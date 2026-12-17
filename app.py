@@ -4,205 +4,231 @@ import numpy as np
 from PIL import Image
 from io import BytesIO
 
-st.set_page_config(page_title="Analizador estocástico XTB", page_icon="📈", layout="wide")
+st.set_page_config(
+    page_title="Analizador Estocástico",
+    page_icon="📈",
+    layout="wide"
+)
 
-st.title("Analizador estocástico XTB")
-st.caption("Lectura experimental de capturas: US100 / DAX · 15 min · 1 h · 4 h")
+st.title("📈 Analizador de ondas estocásticas")
+st.caption("DAX y US100 · 15 minutos · 1 hora · 4 horas")
 
 st.warning(
-    "Esta versión mide de forma aproximada las líneas de los estocásticos en las capturas. "
-    "No es un sistema automático de trading ni garantiza señales, precios de entrada, stops u objetivos. "
-    "Comprueba siempre la lectura en XTB."
+    "Versión experimental: la detección de colores y pendientes es aproximada. "
+    "No utilices sus resultados como señales de trading sin comprobarlos."
 )
 
-st.markdown(
-    "**Configuración reconocida:** EMA 200 roja · EMA 8 amarilla · "
-    "Estocástico 5,3,3 en el panel central · Estocástico 21,3,3 en el panel inferior."
-)
+mercado = st.selectbox("Selecciona el mercado", ["US100", "DAX"])
 
-market = st.selectbox("Mercado", ["US100", "DAX"])
-st.info("Sube las tres capturas del mismo mercado, con el gráfico completo y los dos estocásticos visibles.")
+st.markdown("""
+**Configuración esperada de las capturas:**
+- Estocástico superior: 5,3,3 (azul y naranja).
+- Estocástico inferior: 21,3,3 (azul y amarillo).
+- Ignora las líneas horizontales dibujadas manualmente.
+""")
 
-uploads = {}
-cols = st.columns(3)
-for col, (key, label) in zip(cols, [("15m", "15 minutos"), ("1h", "1 hora"), ("4h", "4 horas")]):
-    with col:
-        uploads[key] = st.file_uploader(
-            f"Captura de {label}",
-            type=["png", "jpg", "jpeg"],
-            key=f"upload_{key}"
-        )
+def cargar_imagen(archivo):
+    datos = np.frombuffer(archivo.getvalue(), np.uint8)
+    imagen = cv2.imdecode(datos, cv2.IMREAD_COLOR)
+    return imagen
 
-def color_mask(hsv, color):
-    # Rangos HSV aproximados, calibrados con las capturas de XTB aportadas.
-    if color == "blue":
-        ranges = [((88, 65, 65), (130, 255, 255))]
-    elif color == "orange":
-        ranges = [((4, 85, 75), (29, 255, 255))]
-    else:  # yellow
-        ranges = [((18, 75, 90), (42, 255, 255))]
-    mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
-    for low, high in ranges:
-        mask |= cv2.inRange(hsv, np.array(low, dtype=np.uint8), np.array(high, dtype=np.uint8))
-    return mask
+def detectar_curva(imagen, color):
+    hsv = cv2.cvtColor(imagen, cv2.COLOR_BGR2HSV)
 
-def line_points(panel, color):
-    hsv = cv2.cvtColor(panel, cv2.COLOR_RGB2HSV)
-    mask = color_mask(hsv, color)
-
-    # Elimina componentes muy pequeños y trazos horizontales largos (rejilla/bordes).
-    # Quita filas casi completas para evitar que la rejilla horizontal se confunda
-    # con las curvas de los indicadores.
-    panel_w = panel.shape[1]
-    row_counts = np.count_nonzero(mask, axis=1)
-    mask[row_counts > panel_w * 0.45, :] = 0
-
-    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
-    clean = np.zeros_like(mask)
-    for i in range(1, n):
-        x, y, w, h, area = stats[i]
-        if area >= 5 and h >= 2 and (w < panel_w * 0.72 or h > 15):
-            clean[labels == i] = 255
-
-    points = []
-    x_start = int(panel_w * 0.52)
-    x_end = int(panel_w * 0.88)
-    for x in range(x_start, x_end):
-        ys = np.where(clean[:, x] > 0)[0]
-        if len(ys):
-            points.append((x, float(np.median(ys))))
-    return points
-
-def extract_value(panel, color):
-    pts = line_points(panel, color)
-    if len(pts) < 5:
-        return None, None, len(pts)
-
-    # Se usa el último punto detectado y se compara con el valor de unos píxeles antes.
-    x_now, y_now = pts[-1]
-    prior_candidates = [p for p in pts if p[0] <= x_now - max(5, int(panel.shape[1] * 0.035))]
-    if not prior_candidates:
-        return None, None, len(pts)
-    _, y_prev = prior_candidates[-1]
-
-    # El área útil del panel corresponde aproximadamente a 0–100.
-    # Se evita usar el borde exterior para reducir el efecto de los marcos.
-    top = panel.shape[0] * 0.035
-    bottom = panel.shape[0] * 0.965
-    value = float(np.clip(100 * (bottom - y_now) / (bottom - top), 0, 100))
-    prev = float(np.clip(100 * (bottom - y_prev) / (bottom - top), 0, 100))
-    direction = "subiendo" if value > prev + 2 else "bajando" if value < prev - 2 else "casi plano"
-    return value, direction, len(pts)
-
-def analyze_image(upload):
-    raw = np.array(Image.open(upload).convert("RGB"))
-    h, w = raw.shape[:2]
-
-    # Las capturas aportadas tienen formato vertical XTB. Se escala a una referencia
-    # de 691 x 1536 para mantener las zonas de panel aunque cambie la resolución.
-    ref_w, ref_h = 691, 1536
-    scale_x, scale_y = w / ref_w, h / ref_h
-
-    def crop_ref(y1, y2):
-        x1, x2 = int(0 * scale_x), int(580 * scale_x)
-        ya, yb = int(y1 * scale_y), int(y2 * scale_y)
-        return raw[ya:yb, x1:x2]
-
-    # Límites observados en las capturas de XTB enviadas por el usuario.
-    fast_panel = crop_ref(824, 1078)
-    slow_panel = crop_ref(1082, 1336)
-
-    fast_blue = extract_value(fast_panel, "blue")
-    fast_orange = extract_value(fast_panel, "orange")
-    slow_blue = extract_value(slow_panel, "blue")
-    slow_yellow = extract_value(slow_panel, "yellow")
-
-    return raw, {
-        "5,3,3": {"Azul": fast_blue, "Naranja": fast_orange},
-        "21,3,3": {"Azul": slow_blue, "Amarilla": slow_yellow},
+    rangos = {
+        "azul": [
+            (np.array([85, 45, 50]), np.array([135, 255, 255]))
+        ],
+        "naranja": [
+            (np.array([5, 65, 65]), np.array([25, 255, 255]))
+        ],
+        "amarillo": [
+            (np.array([20, 65, 80]), np.array([40, 255, 255]))
+        ]
     }
 
-def fmt_reading(item):
-    value, direction, count = item
-    if value is None:
-        return "No detectada con suficiente claridad"
-    return f"{value:.0f}/100 · {direction}"
+    mascara = np.zeros(hsv.shape[:2], dtype=np.uint8)
 
-def zone(value):
-    if value is None:
-        return "sin lectura"
-    if value >= 80:
-        return "zona alta (80–100)"
-    if value <= 20:
-        return "zona baja (0–20)"
-    return "zona intermedia"
+    for inferior, superior in rangos[color]:
+        mascara |= cv2.inRange(hsv, inferior, superior)
 
-def summary_for(tf, readings):
-    fast_b = readings["5,3,3"]["Azul"][0]
-    fast_o = readings["5,3,3"]["Naranja"][0]
-    slow_b = readings["21,3,3"]["Azul"][0]
-    slow_y = readings["21,3,3"]["Amarilla"][0]
+    alto, ancho = mascara.shape
+    puntos = []
 
-    available = [v for v in [fast_b, fast_o, slow_b, slow_y] if v is not None]
-    if len(available) < 3:
-        return "Lectura insuficiente: revisa que ambos paneles estén completos y visibles."
+    # Analiza columnas evitando el eje de precios de la derecha.
+    limite = int(ancho * 0.88)
 
-    fast_up = (readings["5,3,3"]["Azul"][1] == "subiendo" and
-               readings["5,3,3"]["Naranja"][1] == "subiendo")
-    slow_up = (readings["21,3,3"]["Azul"][1] == "subiendo" and
-               readings["21,3,3"]["Amarilla"][1] == "subiendo")
-    fast_down = (readings["5,3,3"]["Azul"][1] == "bajando" and
-                 readings["5,3,3"]["Naranja"][1] == "bajando")
-    slow_down = (readings["21,3,3"]["Azul"][1] == "bajando" and
-                 readings["21,3,3"]["Amarilla"][1] == "bajando")
+    for x in range(0, limite, max(1, ancho // 180)):
+        columna = mascara[:, x]
+        ys = np.where(columna > 0)[0]
 
-    if fast_up and slow_up:
-        return "Ambos estocásticos muestran impulso ascendente en el tramo final. Comprueba que el precio confirme; no equivale por sí solo a una entrada."
-    if fast_down and slow_down:
-        return "Ambos estocásticos muestran impulso descendente en el tramo final. Comprueba que el precio confirme; no equivale por sí solo a una entrada."
-    if fast_up and slow_down:
-        return "Lecturas contradictorias: el 5,3,3 rebota mientras el 21,3,3 aún cae. Puede ser un rebote dentro de un movimiento mayor; prudencia."
-    if fast_down and slow_up:
-        return "Lecturas contradictorias: el 5,3,3 gira a la baja mientras el 21,3,3 aún sube. Puede ser una pausa o corrección; prudencia."
-    return "Impulso mixto o poco definido. Espera confirmación de las velas y de la temporalidad superior."
+        if len(ys):
+            y = int(np.median(ys))
+            puntos.append((x, y))
 
-if st.button("Analizar capturas", type="primary", use_container_width=True):
-    missing = [k for k, v in uploads.items() if v is None]
-    if missing:
-        st.error("Faltan capturas: " + ", ".join(missing) + ". Sube las tres temporalidades.")
+    if len(puntos) < 5:
+        return None
+
+    return np.array(puntos, dtype=float)
+
+def analizar_pendiente(puntos):
+    if puntos is None or len(puntos) < 5:
+        return {
+            "direccion": "No detectada",
+            "pendiente": None,
+            "confianza": "Baja"
+        }
+
+    # Usa el tramo final de la curva.
+    tramo = puntos[-max(5, int(len(puntos) * 0.35)):]
+
+    x = tramo[:, 0]
+    y = tramo[:, 1]
+
+    pendiente = np.polyfit(x, y, 1)[0]
+
+    # En una imagen, menor coordenada Y significa más arriba.
+    if pendiente < -0.035:
+        direccion = "Subiendo"
+    elif pendiente > 0.035:
+        direccion = "Bajando"
     else:
-        results = {}
-        for tf in ["4h", "1h", "15m"]:
-            img, readings = analyze_image(uploads[tf])
-            results[tf] = readings
-        st.subheader(f"Lectura de {market}")
-        for tf, label in [("4h", "4 horas"), ("1h", "1 hora"), ("15m", "15 minutos")]:
-            readings = results[tf]
-            with st.expander(label, expanded=True):
-                c1, c2 = st.columns(2)
-                with c1:
-                    st.markdown("**Estocástico 5,3,3**")
-                    for name, val in readings["5,3,3"].items():
-                        st.write(f"{name}: {fmt_reading(val)}")
-                        if val[0] is not None:
-                            st.caption(zone(val[0]))
-                with c2:
-                    st.markdown("**Estocástico 21,3,3**")
-                    for name, val in readings["21,3,3"].items():
-                        st.write(f"{name}: {fmt_reading(val)}")
-                        if val[0] is not None:
-                            st.caption(zone(val[0]))
-                st.info(summary_for(label, readings))
-        st.warning(
-            "Importante: esta versión experimental solo estima la posición y dirección reciente de las líneas "
-            "estocásticas. Todavía no interpreta de forma fiable las velas, las EMA ni los precios del eje. "
-            "Por eso no emite entradas, stops ni objetivos en puntos."
-        )
+        direccion = "Lateral"
 
-with st.expander("Cómo usarlo"):
-    st.markdown(
-         "1. Selecciona US100 o DAX.\n"
-        "2. Sube una captura de 15 minutos, otra de 1 hora y otra de 4 horas.\n"
-        "3. Pulsa **Analizar capturas**.\n"
-        "4. Compara la lectura con el gráfico original de XTB antes de tomar cualquier decisión."
+    confianza = "Media" if len(puntos) >= 15 else "Baja"
+
+    return {
+        "direccion": direccion,
+        "pendiente": round(float(pendiente), 4),
+        "confianza": confianza
+    }
+
+def analizar_panel(imagen, nombre):
+    alto, ancho = imagen.shape[:2]
+
+    # Zonas aproximadas para capturas verticales de XTB.
+    # Se utiliza la proporción de la imagen para adaptarse al tamaño.
+    if nombre == "5,3,3":
+        y1 = int(alto * 0.535)
+        y2 = int(alto * 0.705)
+    else:
+        y1 = int(alto * 0.705)
+        y2 = int(alto * 0.875)
+
+    panel = imagen[y1:y2, :]
+
+    if panel.size == 0:
+        return None, None
+
+    azul = detectar_curva(panel, "azul")
+
+    if nombre == "5,3,3":
+        segundo_color = "naranja"
+    else:
+        segundo_color = "amarillo"
+
+    segunda = detectar_curva(panel, segundo_color)
+
+    return analizar_pendiente(azul), analizar_pendiente(segunda)
+
+def mostrar_resultado(nombre, resultado):
+    st.markdown(f"**{nombre}**")
+
+    if resultado is None:
+        st.write("No se ha podido analizar.")
+        return
+
+    st.write("Dirección:", resultado["direccion"])
+    st.write("Confianza:", resultado["confianza"])
+
+def procesar_captura(archivo, temporalidad):
+    imagen = cargar_imagen(archivo)
+
+    if imagen is None:
+        st.error("No se ha podido abrir esta imagen.")
+        return
+
+    st.image(
+        cv2.cvtColor(imagen, cv2.COLOR_BGR2RGB),
+        caption=f"Captura de {temporalidad}",
+        use_container_width=True
     )
+
+    rapido, lento = None, None
+
+    rapido, lento = analizar_panel(imagen, "5,3,3")
+    rapido2, lento2 = analizar_panel(imagen, "21,3,3")
+
+    st.subheader(f"Análisis de {temporalidad}")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        st.markdown("### Estocástico 5,3,3")
+        mostrar_resultado("Línea azul", rapido)
+        mostrar_resultado("Línea naranja", lento)
+
+    with col2:
+        st.markdown("### Estocástico 21,3,3")
+        mostrar_resultado("Línea azul", rapido2)
+        mostrar_resultado("Línea amarilla", lento2)
+
+    resultados = [
+        rapido, lento, rapido2, lento2
+    ]
+
+    direcciones = [
+        r["direccion"] for r in resultados if r is not None
+    ]
+
+    if len(direcciones) == 4:
+        subiendo = direcciones.count("Subiendo")
+        bajando = direcciones.count("Bajando")
+
+        st.markdown("### Lectura conjunta")
+
+        if subiendo >= 3:
+            st.success("Predominio de pendientes ascendentes.")
+        elif bajando >= 3:
+            st.error("Predominio de pendientes descendentes.")
+        else:
+            st.info("Lecturas mezcladas: no hay una dirección clara.")
+
+    st.caption(
+        "La aplicación todavía no interpreta de forma fiable "
+        "las zonas 20/80, cruces, velas, EMA ni niveles de entrada."
+    )
+
+capturas = {}
+
+for temporalidad in ["15 minutos", "1 hora", "4 horas"]:
+    st.divider()
+    st.subheader(temporalidad)
+
+    archivo = st.file_uploader(
+        f"Sube la captura de {temporalidad}",
+        type=["png", "jpg", "jpeg"],
+        key=temporalidad
+    )
+
+    capturas[temporalidad] = archivo
+
+if st.button("Analizar las tres capturas", type="primary"):
+    if not all(capturas.values()):
+        st.error("Debes subir las tres capturas.")
+    else:
+        for temporalidad in ["4 horas", "1 hora", "15 minutos"]:
+            with st.expander(
+                f"Resultado: {temporalidad}",
+                expanded=True
+            ):
+                procesar_captura(
+                    capturas[temporalidad],
+                    temporalidad
+                )
+
+st.divider()
+st.caption(
+    "Analizador experimental. No proporciona asesoramiento financiero "
+    "ni garantiza resultados."
+)
