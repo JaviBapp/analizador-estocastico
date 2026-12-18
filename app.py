@@ -4,231 +4,300 @@ import numpy as np
 from PIL import Image
 from io import BytesIO
 
-st.set_page_config(
-    page_title="Analizador Estocástico",
-    page_icon="📈",
-    layout="wide"
-)
+st.set_page_config(page_title="Analizador Estocástico", page_icon="📈", layout="wide")
 
 st.title("📈 Analizador de ondas estocásticas")
-st.caption("DAX y US100 · 15 minutos · 1 hora · 4 horas")
+st.caption("DAX / US100 · 15 minutos · 1 hora · 4 horas")
 
 st.warning(
-    "Versión experimental: la detección de colores y pendientes es aproximada. "
-    "No utilices sus resultados como señales de trading sin comprobarlos."
+    "Herramienta experimental. Analiza visualmente las curvas de las capturas; "
+    "no lee cotizaciones en directo ni garantiza señales. No operes únicamente con este resultado."
 )
 
-mercado = st.selectbox("Selecciona el mercado", ["US100", "DAX"])
+mercado = st.selectbox("Mercado", ["US100", "DAX"])
 
-st.markdown("""
-**Configuración esperada de las capturas:**
-- Estocástico superior: 5,3,3 (azul y naranja).
-- Estocástico inferior: 21,3,3 (azul y amarillo).
-- Ignora las líneas horizontales dibujadas manualmente.
-""")
+st.markdown(
+    "**Indicadores esperados:** panel superior = 5,3,3 (azul y naranja); "
+    "panel inferior = 21,3,3 (azul y amarillo)."
+)
 
-def cargar_imagen(archivo):
-    datos = np.frombuffer(archivo.getvalue(), np.uint8)
-    imagen = cv2.imdecode(datos, cv2.IMREAD_COLOR)
-    return imagen
+with st.expander("Ajustes de detección de los paneles", expanded=False):
+    st.write(
+        "Los valores iniciales están ajustados a las capturas verticales de XTB "
+        "que hemos utilizado. Si la imagen tiene otro diseño o zoom, habrá que reajustarlos."
+    )
+    fast_top = st.slider("Inicio panel 5,3,3 (% altura)", 40, 75, 53)
+    fast_bottom = st.slider("Final panel 5,3,3 (% altura)", fast_top + 5, 85, 71)
+    slow_top = st.slider("Inicio panel 21,3,3 (% altura)", fast_bottom, 85, 71)
+    slow_bottom = st.slider("Final panel 21,3,3 (% altura)", slow_top + 5, 98, 88)
+    x_end = st.slider("Final zona de gráfico (% anchura; excluye escala derecha)", 60, 100, 84)
 
-def detectar_curva(imagen, color):
-    hsv = cv2.cvtColor(imagen, cv2.COLOR_BGR2HSV)
+def decode_image(upload):
+    raw = np.frombuffer(upload.getvalue(), dtype=np.uint8)
+    return cv2.imdecode(raw, cv2.IMREAD_COLOR)
 
-    rangos = {
-        "azul": [
-            (np.array([85, 45, 50]), np.array([135, 255, 255]))
-        ],
-        "naranja": [
-            (np.array([5, 65, 65]), np.array([25, 255, 255]))
-        ],
-        "amarillo": [
-            (np.array([20, 65, 80]), np.array([40, 255, 255]))
-        ]
-    }
+def color_mask(hsv, color):
+    if color == "blue":
+        ranges = [(np.array([88, 45, 45]), np.array([137, 255, 255]))]
+    elif color == "orange":
+        ranges = [(np.array([4, 75, 65]), np.array([22, 255, 255]))]
+    else:  # yellow
+        ranges = [(np.array([22, 65, 75]), np.array([43, 255, 255]))]
 
-    mascara = np.zeros(hsv.shape[:2], dtype=np.uint8)
+    mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+    for low, high in ranges:
+        mask = cv2.bitwise_or(mask, cv2.inRange(hsv, low, high))
+    return mask
 
-    for inferior, superior in rangos[color]:
-        mascara |= cv2.inRange(hsv, inferior, superior)
+def trace_curve(panel_bgr, color):
+    hsv = cv2.cvtColor(panel_bgr, cv2.COLOR_BGR2HSV)
+    mask = color_mask(hsv, color)
+    h, w = mask.shape
+    x_limit = max(1, int(w * (x_end / 100)))
+    step = max(1, w // 260)
 
-    alto, ancho = mascara.shape
-    puntos = []
+    xs, ys = [], []
+    previous_y = None
 
-    # Analiza columnas evitando el eje de precios de la derecha.
-    limite = int(ancho * 0.88)
+    for x in range(0, x_limit, step):
+        candidates = np.where(mask[:, x] > 0)[0]
+        if len(candidates) == 0:
+            continue
 
-    for x in range(0, limite, max(1, ancho // 180)):
-        columna = mascara[:, x]
-        ys = np.where(columna > 0)[0]
+        # Evita saltos a otros elementos del mismo color: sigue el trazo más cercano.
+        if previous_y is None:
+            y = float(np.median(candidates))
+        else:
+            distances = np.abs(candidates - previous_y)
+            nearest = candidates[distances <= max(12, int(h * 0.10))]
+            if len(nearest) == 0:
+                continue
+            y = float(np.median(nearest))
 
-        if len(ys):
-            y = int(np.median(ys))
-            puntos.append((x, y))
+        xs.append(x)
+        ys.append(y)
+        previous_y = y
 
-    if len(puntos) < 5:
+    if len(xs) < 8:
         return None
 
-    return np.array(puntos, dtype=float)
+    xs = np.asarray(xs, dtype=float)
+    ys = np.asarray(ys, dtype=float)
+    # Convierte coordenada vertical en valor estocástico aproximado (0-100).
+    values = 100.0 * (1.0 - ys / max(1, h - 1))
+    values = np.clip(values, 0, 100)
+    return xs, values, h, w
 
-def analizar_pendiente(puntos):
-    if puntos is None or len(puntos) < 5:
-        return {
-            "direccion": "No detectada",
-            "pendiente": None,
-            "confianza": "Baja"
-        }
+def summarize_trace(trace):
+    if trace is None:
+        return None
 
-    # Usa el tramo final de la curva.
-    tramo = puntos[-max(5, int(len(puntos) * 0.35)):]
+    xs, vals, h, w = trace
+    span = max(1.0, xs[-1] - xs[0])
+    # Usa el tramo final de la curva para estimar la dirección reciente.
+    cutoff = xs[-1] - span * 0.28
+    recent = xs >= cutoff
+    rx, rv = xs[recent], vals[recent]
 
-    x = tramo[:, 0]
-    y = tramo[:, 1]
+    if len(rv) < 5:
+        return None
 
-    pendiente = np.polyfit(x, y, 1)[0]
+    slope = float(np.polyfit(rx, rv, 1)[0])
+    delta = float(rv[-1] - rv[0])
 
-    # En una imagen, menor coordenada Y significa más arriba.
-    if pendiente < -0.035:
-        direccion = "Subiendo"
-    elif pendiente > 0.035:
-        direccion = "Bajando"
+    if delta >= 5:
+        direction = "Subiendo"
+    elif delta <= -5:
+        direction = "Bajando"
     else:
-        direccion = "Lateral"
+        direction = "Lateral"
 
-    confianza = "Media" if len(puntos) >= 15 else "Baja"
+    current = float(np.median(vals[-min(3, len(vals)):]))
+    if current >= 80:
+        zone = "Sobrecompra (80–100)"
+    elif current <= 20:
+        zone = "Sobreventa (0–20)"
+    else:
+        zone = "Zona intermedia (20–80)"
+
+    coverage = len(xs) / max(1, int(w / max(1, w // 260)))
+    confidence = "Media" if len(xs) >= 25 and coverage > 0.25 else "Baja"
 
     return {
-        "direccion": direccion,
-        "pendiente": round(float(pendiente), 4),
-        "confianza": confianza
+        "direction": direction,
+        "value": current,
+        "zone": zone,
+        "delta": delta,
+        "confidence": confidence,
+        "xs": xs,
+        "values": vals,
     }
 
-def analizar_panel(imagen, nombre):
-    alto, ancho = imagen.shape[:2]
+def detect_cross(trace_a, trace_b):
+    if trace_a is None or trace_b is None:
+        return "No detectable"
 
-    # Zonas aproximadas para capturas verticales de XTB.
-    # Se utiliza la proporción de la imagen para adaptarse al tamaño.
-    if nombre == "5,3,3":
-        y1 = int(alto * 0.535)
-        y2 = int(alto * 0.705)
-    else:
-        y1 = int(alto * 0.705)
-        y2 = int(alto * 0.875)
+    xa, va, _, _ = trace_a
+    xb, vb, _, _ = trace_b
 
-    panel = imagen[y1:y2, :]
+    left = max(xa[0], xb[0])
+    right = min(xa[-1], xb[-1])
+    if right <= left:
+        return "No detectable"
 
-    if panel.size == 0:
-        return None, None
+    grid = np.linspace(left, right, 100)
+    a = np.interp(grid, xa, va)
+    b = np.interp(grid, xb, vb)
+    diff = a - b
 
-    azul = detectar_curva(panel, "azul")
+    # Suavizado corto para reducir falsos cruces por píxeles aislados.
+    kernel = np.ones(5) / 5
+    smooth = np.convolve(diff, kernel, mode="same")
+    signs = np.sign(smooth)
+    changes = np.where(signs[1:] * signs[:-1] < 0)[0]
 
-    if nombre == "5,3,3":
-        segundo_color = "naranja"
-    else:
-        segundo_color = "amarillo"
+    if len(changes) == 0:
+        return "Sin cruce reciente"
 
-    segunda = detectar_curva(panel, segundo_color)
+    last = int(changes[-1])
+    if last >= 85:
+        return "Cruce muy reciente"
+    if last >= 70:
+        return "Cruce reciente"
+    return "Cruce anterior"
 
-    return analizar_pendiente(azul), analizar_pendiente(segunda)
+def analyze_panel(image, top_pct, bottom_pct, first_color, second_color):
+    h = image.shape[0]
+    y1 = int(h * top_pct / 100)
+    y2 = int(h * bottom_pct / 100)
+    panel = image[y1:y2, :]
+    if panel.size == 0 or y2 <= y1:
+        return None
 
-def mostrar_resultado(nombre, resultado):
-    st.markdown(f"**{nombre}**")
+    first = trace_curve(panel, first_color)
+    second = trace_curve(panel, second_color)
+    return {
+        "first_trace": first,
+        "second_trace": second,
+        "first": summarize_trace(first),
+        "second": summarize_trace(second),
+        "cross": detect_cross(first, second),
+    }
 
-    if resultado is None:
-        st.write("No se ha podido analizar.")
-        return
+def direction_word(result):
+    return result["direction"] if result else "No detectada"
 
-    st.write("Dirección:", resultado["direccion"])
-    st.write("Confianza:", resultado["confianza"])
+def show_indicator(title, data, first_name, second_name):
+    st.markdown(f"**{title}**")
+    c1, c2 = st.columns(2)
+    for col, label, key in [
+        (c1, first_name, "first"),
+        (c2, second_name, "second"),
+    ]:
+        with col:
+            st.write(label)
+            r = data[key]
+            if r is None:
+                st.error("No se ha podido detectar la curva.")
+            else:
+                st.write(f"Dirección: **{r['direction']}**")
+                st.write(f"Valor visual aprox.: **{r['value']:.0f}/100**")
+                st.write(f"Zona: {r['zone']}")
+                st.write(f"Confianza: {r['confidence']}")
+    st.write(f"Cruce entre líneas: **{data['cross']}**")
 
-def procesar_captura(archivo, temporalidad):
-    imagen = cargar_imagen(archivo)
+def combined_reading(results):
+    directions = []
+    for item in results.values():
+        for key in ("first", "second"):
+            r = item[key] if item else None
+            if r:
+                directions.append(r["direction"])
 
-    if imagen is None:
-        st.error("No se ha podido abrir esta imagen.")
-        return
+    if len(directions) < 4:
+        return "No hay suficientes curvas detectadas para una lectura conjunta."
 
-    st.image(
-        cv2.cvtColor(imagen, cv2.COLOR_BGR2RGB),
-        caption=f"Captura de {temporalidad}",
-        use_container_width=True
-    )
+    up = directions.count("Subiendo")
+    down = directions.count("Bajando")
+    lateral = directions.count("Lateral")
 
-    rapido, lento = None, None
+    if up >= 5:
+        return "Predominio ascendente en las curvas detectadas."
+    if down >= 5:
+        return "Predominio descendente en las curvas detectadas."
+    if up >= 3 and down >= 3:
+        return "Señales enfrentadas: unas curvas suben y otras bajan."
+    if lateral >= 4:
+        return "Predomina el movimiento lateral."
+    return "Lectura mixta: no hay una dirección suficientemente dominante."
 
-    rapido, lento = analizar_panel(imagen, "5,3,3")
-    rapido2, lento2 = analizar_panel(imagen, "21,3,3")
-
-    st.subheader(f"Análisis de {temporalidad}")
-
-    col1, col2 = st.columns(2)
-
-    with col1:
-        st.markdown("### Estocástico 5,3,3")
-        mostrar_resultado("Línea azul", rapido)
-        mostrar_resultado("Línea naranja", lento)
-
-    with col2:
-        st.markdown("### Estocástico 21,3,3")
-        mostrar_resultado("Línea azul", rapido2)
-        mostrar_resultado("Línea amarilla", lento2)
-
-    resultados = [
-        rapido, lento, rapido2, lento2
-    ]
-
-    direcciones = [
-        r["direccion"] for r in resultados if r is not None
-    ]
-
-    if len(direcciones) == 4:
-        subiendo = direcciones.count("Subiendo")
-        bajando = direcciones.count("Bajando")
-
-        st.markdown("### Lectura conjunta")
-
-        if subiendo >= 3:
-            st.success("Predominio de pendientes ascendentes.")
-        elif bajando >= 3:
-            st.error("Predominio de pendientes descendentes.")
-        else:
-            st.info("Lecturas mezcladas: no hay una dirección clara.")
-
-    st.caption(
-        "La aplicación todavía no interpreta de forma fiable "
-        "las zonas 20/80, cruces, velas, EMA ni niveles de entrada."
-    )
-
-capturas = {}
-
-for temporalidad in ["15 minutos", "1 hora", "4 horas"]:
+uploads = {}
+for timeframe in ["15 minutos", "1 hora", "4 horas"]:
     st.divider()
-    st.subheader(temporalidad)
-
-    archivo = st.file_uploader(
-        f"Sube la captura de {temporalidad}",
+    uploads[timeframe] = st.file_uploader(
+        f"Captura XTB de {timeframe}",
         type=["png", "jpg", "jpeg"],
-        key=temporalidad
+        key=f"upload_{timeframe}",
     )
 
-    capturas[temporalidad] = archivo
-
-if st.button("Analizar las tres capturas", type="primary"):
-    if not all(capturas.values()):
-        st.error("Debes subir las tres capturas.")
+if st.button("Analizar capturas", type="primary"):
+    if not all(uploads.values()):
+        st.error("Sube las tres capturas antes de analizar.")
     else:
-        for temporalidad in ["4 horas", "1 hora", "15 minutos"]:
-            with st.expander(
-                f"Resultado: {temporalidad}",
-                expanded=True
-            ):
-                procesar_captura(
-                    capturas[temporalidad],
-                    temporalidad
+        all_results = {}
+        for timeframe in ["4 horas", "1 hora", "15 minutos"]:
+            image = decode_image(uploads[timeframe])
+            if image is None:
+                st.error(f"No se pudo abrir la captura de {timeframe}.")
+                continue
+
+            fast = analyze_panel(image, fast_top, fast_bottom, "blue", "orange")
+            slow = analyze_panel(image, slow_top, slow_bottom, "blue", "yellow")
+            all_results[timeframe] = {"fast": fast, "slow": slow}
+
+            with st.expander(f"Resultado: {timeframe}", expanded=True):
+                st.image(
+                    cv2.cvtColor(image, cv2.COLOR_BGR2RGB),
+                    caption=f"Captura original · {timeframe}",
+                    use_container_width=True,
                 )
+                if fast is None or slow is None:
+                    st.error("No se han podido localizar los paneles. Revisa los ajustes.")
+                    continue
+                show_indicator("Estocástico 5,3,3", fast, "Línea azul", "Línea naranja")
+                st.divider()
+                show_indicator("Estocástico 21,3,3", slow, "Línea azul", "Línea amarilla")
+
+        if len(all_results) == 3:
+            st.divider()
+            st.subheader("Lectura conjunta de las tres temporalidades")
+            for timeframe in ["4 horas", "1 hora", "15 minutos"]:
+                item = all_results[timeframe]
+                st.write(
+                    f"**{timeframe}:** 5,3,3 = "
+                    f"{direction_word(item['fast']['first'])} / "
+                    f"{direction_word(item['fast']['second'])}; "
+                    f"21,3,3 = "
+                    f"{direction_word(item['slow']['first'])} / "
+                    f"{direction_word(item['slow']['second'])}."
+                )
+            st.info(combined_reading({
+                tf: {
+                    "first": result["fast"]["first"],
+                    "second": result["fast"]["second"],
+                }
+                for tf, result in all_results.items()
+            }))
+
+            st.warning(
+                "Esta versión estima valores y cruces a partir de píxeles. "
+                "La zona 20/80 y los cruces pueden fallar por colores, zoom, "
+                "compresión o posición de los paneles. Aún no calcula entradas, "
+                "stops ni objetivos de precio."
+            )
 
 st.divider()
 st.caption(
-    "Analizador experimental. No proporciona asesoramiento financiero "
-    "ni garantiza resultados."
+    "Analizador experimental de capturas estáticas. No está conectado a XTB "
+    "y no sustituye una comprobación manual."
 )
