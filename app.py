@@ -3,310 +3,310 @@ import numpy as np
 import cv2
 import pytesseract
 import re
-from PIL import Image
+from PIL import Image, ImageOps, ImageEnhance
 from pytesseract import Output
 
-st.set_page_config(
-    page_title="Analizador DAX y NASDAQ 4H",
-    page_icon="📊",
-    layout="wide"
-)
-
-st.title("📊 Analizador técnico 4H")
+st.set_page_config(page_title="Analizador 4H", page_icon="📊", layout="wide")
+st.title("Analizador técnico 4H")
 st.caption("DAX · NASDAQ 100 · Bollinger · Estocástico 10,3,3")
 
 st.warning(
-    "Prototipo experimental. Analiza capturas, no recibe datos en directo "
-    "y no garantiza señales ni beneficios. Comprueba siempre los niveles."
+    "Prototipo experimental: analiza píxeles de una captura, no está conectado a XTB "
+    "y no garantiza señales ni beneficios. Verifica los resultados antes de operar."
 )
 
 mercado = st.selectbox("Mercado", ["DAX", "NASDAQ 100"])
-
 objetivo = 20 if mercado == "DAX" else 40
-
-st.write(f"**Objetivo orientativo: {objetivo} puntos**")
-st.write("Temporalidad: 4 horas")
-st.write("Indicadores: Bollinger y estocástico 10,3,3")
-
-archivo = st.file_uploader(
-    "Sube tu captura completa de XTB",
-    type=["png", "jpg", "jpeg"]
-)
+st.write(f"Objetivo orientativo: **{objetivo} puntos**")
+archivo = st.file_uploader("Sube una captura completa de XTB en 4 horas", type=["png", "jpg", "jpeg"])
 
 
-def numero(texto):
-    """Convierte números OCR habituales a formato decimal."""
-    texto = texto.strip().replace(" ", "")
-    texto = texto.replace("O", "0").replace("o", "0")
-    texto = texto.replace("I", "1").replace("l", "1")
-
-    if not re.fullmatch(r"[+-]?\d[\d.,]*", texto):
+def parsear_precio(raw):
+    """Interpreta formatos españoles como 28.750,0 y 28.500."""
+    s = raw.strip().replace(" ", "").replace("O", "0").replace("o", "0")
+    s = s.replace("I", "1").replace("l", "1")
+    s = re.sub(r"[^0-9.,+-]", "", s)
+    if not re.search(r"\d", s):
         return None
 
-    # En los ejes financieros suele haber separadores de miles.
-    texto = texto.replace(",", ".")
-    partes = texto.split(".")
-
-    if len(partes) > 2:
-        texto = "".join(partes[:-1]) + "." + partes[-1]
-
+    # XTB en español suele mostrar punto de miles y coma decimal.
+    if "." in s and "," in s:
+        s = s.replace(".", "").replace(",", ".")
+    elif "," in s:
+        # Una coma seguida de uno o dos dígitos suele ser decimal.
+        tail = s.split(",")[-1]
+        if len(tail) <= 2:
+            s = s.replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "." in s:
+        parts = s.split(".")
+        # 28.750 normalmente significa 28 750, no 28.750.
+        if len(parts) == 2 and len(parts[1]) == 3:
+            s = "".join(parts)
+        elif len(parts) > 2:
+            s = "".join(parts)
     try:
-        return float(texto)
+        return float(s)
     except ValueError:
         return None
 
 
-def leer_eje(imagen):
-    """Busca números en el margen derecho de la captura."""
-    ancho, alto = imagen.size
-    margen = imagen.crop((
-        int(ancho * 0.78),
-        int(alto * 0.03),
-        ancho,
-        int(alto * 0.75)
-    ))
+def leer_eje(img):
+    w, h = img.size
+    # Eje derecho: se excluye la mayor parte del gráfico.
+    crop = img.crop((int(w * 0.82), int(h * 0.08), w, int(h * 0.72)))
+    crop = ImageOps.grayscale(crop)
+    crop = crop.resize((crop.width * 4, crop.height * 4), Image.Resampling.LANCZOS)
 
-    gris = cv2.cvtColor(np.array(margen), cv2.COLOR_RGB2GRAY)
-    ampliada = cv2.resize(
-        gris, None, fx=3, fy=3,
-        interpolation=cv2.INTER_CUBIC
-    )
+    lecturas = []
+    configs = ["--psm 6", "--psm 11", "--psm 12"]
+    variantes = [
+        crop,
+        ImageEnhance.Contrast(crop).enhance(2.0),
+        crop.point(lambda p: 255 if p > 145 else 0)
+    ]
 
-    datos = pytesseract.image_to_data(
-        ampliada,
-        config="--psm 11",
-        output_type=Output.DICT
-    )
+    for variante in variantes:
+        for config in configs:
+            data = pytesseract.image_to_data(
+                variante, config=config, output_type=Output.DICT
+            )
+            for i, raw in enumerate(data["text"]):
+                conf = float(data["conf"][i])
+                if conf < 20:
+                    continue
+                value = parsear_precio(raw)
+                if value is None:
+                    continue
+                cy = (data["top"][i] + data["height"][i] / 2) / 4
+                original_y = int(h * 0.08 + cy)
+                lecturas.append({
+                    "precio": value,
+                    "y": original_y,
+                    "texto": raw,
+                    "conf": conf
+                })
 
-    encontrados = []
+    # Agrupa lecturas repetidas en la misma altura y conserva la más fiable.
+    lecturas.sort(key=lambda x: x["y"])
+    agrupadas = []
+    for item in lecturas:
+        if agrupadas and abs(item["y"] - agrupadas[-1]["y"]) <= 9:
+            if item["conf"] > agrupadas[-1]["conf"]:
+                agrupadas[-1] = item
+        else:
+            agrupadas.append(item)
 
-    for i, texto in enumerate(datos["text"]):
-        valor = numero(texto)
-        confianza = float(datos["conf"][i])
-
-        if valor is None or confianza < 35:
-            continue
-
-        centro_y = (
-            datos["top"][i] + datos["height"][i] / 2
-        ) / 3
-
-        posicion_original = int(alto * 0.03 + centro_y)
-
-        encontrados.append({
-            "precio": valor,
-            "y": posicion_original,
-            "confianza": confianza
-        })
-
-    # Eliminar lecturas duplicadas muy próximas.
-    encontrados.sort(key=lambda x: x["y"])
-    limpios = []
-
-    for punto in encontrados:
-        if not limpios or abs(
-            punto["y"] - limpios[-1]["y"]
-        ) > 8:
-            limpios.append(punto)
-
-    return limpios
+    # Quita precios manifiestamente fuera del rango habitual de índices.
+    agrupadas = [p for p in agrupadas if p["precio"] > 100]
+    return agrupadas
 
 
-def calibrar_escala(puntos):
-    """Ajusta una relación lineal entre altura y precio."""
+def calibrar(puntos):
     if len(puntos) < 2:
-        return None
+        return None, "No se han reconocido al menos dos precios del eje."
 
-    ys = np.array([p["y"] for p in puntos], dtype=float)
-    precios = np.array(
-        [p["precio"] for p in puntos], dtype=float
-    )
+    # Busca pares de puntos con precios distintos y alturas distintas.
+    pares = []
+    for i in range(len(puntos)):
+        for j in range(i + 1, len(puntos)):
+            a, b = puntos[i], puntos[j]
+            dy = b["y"] - a["y"]
+            dp = b["precio"] - a["precio"]
+            if abs(dy) >= 20 and abs(dp) >= 1:
+                slope = dp / dy
+                pares.append((a, b, slope))
 
-    # La escala de precio debe cambiar de forma monotónica.
-    diferencias = np.diff(precios)
+    if not pares:
+        return None, "Los números reconocidos no permiten construir una escala."
 
-    if not (
-        np.all(diferencias > 0) or
-        np.all(diferencias < 0)
-    ):
-        return None
+    # Elige la pendiente mediana para reducir el efecto de una lectura OCR errónea.
+    slopes = np.array([p[2] for p in pares])
+    mediana = float(np.median(slopes))
+    candidatos = [p for p in pares if abs(p[2] - mediana) <= max(abs(mediana) * 0.2, 0.0001)]
+    if not candidatos:
+        return None, "Las lecturas del eje son inconsistentes."
 
-    pendiente, origen = np.polyfit(ys, precios, 1)
-
-    if abs(pendiente) < 0.000001:
-        return None
-
-    return pendiente, origen
-
-
-def precio_en_y(y, escala):
-    pendiente, origen = escala
-    return pendiente * y + origen
+    a, b, _ = candidatos[len(candidatos) // 2]
+    slope = (b["precio"] - a["precio"]) / (b["y"] - a["y"])
+    intercept = a["precio"] - slope * a["y"]
+    return (slope, intercept), None
 
 
-def buscar_zonas(imagen, escala):
-    """
-    Localiza concentraciones horizontales de color en la zona del precio.
-    Son candidatos visuales, no soportes/resistencias confirmados.
-    """
-    arr = np.array(imagen.convert("RGB"))
-    alto, ancho, _ = arr.shape
+def precio_y(y, escala):
+    m, c = escala
+    return m * y + c
 
-    x0 = int(ancho * 0.08)
-    x1 = int(ancho * 0.78)
-    y0 = int(alto * 0.05)
-    y1 = int(alto * 0.72)
 
+def detectar_velas(img):
+    """Estimación visual experimental de velas verdes/rojas mediante color."""
+    arr = np.array(img.convert("RGB"))
+    h, w, _ = arr.shape
+
+    # Zona de precio: se excluyen eje derecho y panel del estocástico.
+    x0, x1 = int(w * 0.02), int(w * 0.82)
+    y0, y1 = int(h * 0.11), int(h * 0.67)
     roi = arr[y0:y1, x0:x1]
 
-    hsv = cv2.cvtColor(roi, cv2.COLOR_RGB2HSV)
+    r = roi[:, :, 0].astype(int)
+    g = roi[:, :, 1].astype(int)
+    b = roi[:, :, 2].astype(int)
 
-    # Elementos coloreados: velas e indicadores pueden aparecer aquí.
-    mascara = cv2.inRange(
-        hsv,
-        np.array([0, 35, 45]),
-        np.array([179, 255, 255])
-    )
+    green = (g > r * 1.25) & (g > b * 1.12) & (g > 65)
+    red = (r > g * 1.25) & (r > b * 1.10) & (r > 75)
 
-    puntuacion = mascara.sum(axis=1).astype(float)
-    puntuacion = np.convolve(
-        puntuacion,
-        np.ones(7) / 7,
-        mode="same"
-    )
+    candles = []
+    for mask, color in [(green, "alcista"), (red, "bajista")]:
+        active = np.where(mask.sum(axis=0) >= 2)[0]
+        if len(active) == 0:
+            continue
 
-    if puntuacion.max() == 0:
-        return []
+        groups = []
+        for x in active:
+            if not groups or x - groups[-1][-1] > 2:
+                groups.append([int(x)])
+            else:
+                groups[-1].append(int(x))
 
-    umbral = np.percentile(puntuacion, 92)
-    filas = np.where(puntuacion >= umbral)[0]
+        for group in groups:
+            if len(group) > 18:
+                continue
+            xs = group
+            sub = mask[:, xs]
+            ys = np.where(sub.any(axis=1))[0]
+            if len(ys) < 4:
+                continue
 
-    grupos = []
+            row_width = sub.sum(axis=1)
+            max_width = max(1, int(row_width.max()))
+            body_rows = np.where(row_width >= max(2, max_width * 0.55))[0]
+            if len(body_rows) >= 2:
+                body_top = int(body_rows.min())
+                body_bottom = int(body_rows.max())
+                body_size = body_bottom - body_top
+            else:
+                body_top = int(ys.min())
+                body_bottom = int(ys.max())
+                body_size = 0
 
-    for fila in filas:
-        if not grupos or fila - grupos[-1][-1] > 6:
-            grupos.append([int(fila)])
-        else:
-            grupos[-1].append(int(fila))
+            candles.append({
+                "x": x0 + int(np.mean(xs)),
+                "high_y": y0 + int(ys.min()),
+                "low_y": y0 + int(ys.max()),
+                "body_top_y": y0 + body_top,
+                "body_bottom_y": y0 + body_bottom,
+                "body_size": body_size,
+                "color": color
+            })
 
-    zonas = []
-
-    for grupo in grupos:
-        y = y0 + int(np.mean(grupo))
-        precio = precio_en_y(y, escala)
-
-        zonas.append({
-            "y": y,
-            "precio": precio,
-            "fuerza_visual": round(
-                float(np.mean(puntuacion[grupo])), 1
-            )
-        })
-
-    return zonas
+    candles.sort(key=lambda c: c["x"])
+    # Quita duplicados cercanos que pueden surgir por agrupación de colores.
+    clean = []
+    for c in candles:
+        if clean and abs(c["x"] - clean[-1]["x"]) <= 3:
+            continue
+        clean.append(c)
+    return clean
 
 
-def detectar_patrones_basicos(imagen):
-    """
-    La detección real de patrones requiere separar correctamente
-    cada vela. Esta versión no inventa patrones a partir de píxeles.
-    """
-    return [
-        "No se puede confirmar la forma de cada vela con fiabilidad "
-        "a partir de esta captura."
+def patrones(candles):
+    found = []
+    if not candles:
+        return ["No se han podido separar velas con suficiente claridad."]
+
+    recent = candles[-12:]
+    for i, c in enumerate(recent):
+        total = max(1, c["low_y"] - c["high_y"])
+        body = max(1, c["body_size"])
+        upper = max(0, c["body_top_y"] - c["high_y"])
+        lower = max(0, c["low_y"] - c["body_bottom_y"])
+
+        if lower > body * 1.8 and upper < body * 1.2:
+            found.append("Posible martillo / vela con rechazo inferior")
+        if upper > body * 1.8 and lower < body * 1.2:
+            found.append("Posible estrella fugaz / rechazo superior")
+        if body / total > 0.75:
+            found.append("Vela de cuerpo amplio (posible impulso)")
+
+    if len(recent) >= 3:
+        last3 = recent[-3:]
+        if all(c["color"] == "alcista" for c in last3):
+            found.append("Tres velas alcistas consecutivas")
+        if all(c["color"] == "bajista" for c in last3):
+            found.append("Tres velas bajistas consecutivas")
+
+    return list(dict.fromkeys(found)) or [
+        "No se ha identificado un patrón claro entre los patrones básicos."
     ]
 
 
 if archivo:
-    imagen = Image.open(archivo).convert("RGB")
+    img = Image.open(archivo).convert("RGB")
+    st.subheader("Informe de " + mercado)
 
-    st.subheader("Análisis de la captura")
+    with st.spinner("Leyendo números y examinando velas..."):
+        puntos = leer_eje(img)
+        escala, error = calibrar(puntos)
+        velas = detectar_velas(img)
+        encontrados = patrones(velas)
 
-    puntos = leer_eje(imagen)
-
-    st.write("### 1. Lectura de precios del eje")
-
+    st.markdown("### 1. Precios reconocidos")
     if puntos:
         for p in puntos:
             st.write(
-                f"Precio leído: **{p['precio']}** "
-                f"· altura: {p['y']} px "
-                f"· confianza OCR: {p['confianza']:.0f}%"
+                f"**{p['precio']:,.2f}** · altura {p['y']} px "
+                f"· lectura {p['conf']:.0f}%"
             )
     else:
-        st.error("No he podido reconocer números suficientes.")
+        st.error("No he podido reconocer los números del eje derecho.")
 
-    escala = calibrar_escala(puntos)
-
-    st.write("### 2. Reconstrucción de la escala")
-
-    if escala is None:
-        st.error(
-            "No hay dos o más precios válidos y ordenados. "
-            "No calcularé precios estimados ni niveles numéricos."
+    st.markdown("### 2. Escala de precios")
+    if escala:
+        st.success("Escala matemática reconstruida.")
+        st.write(
+            "El programa puede estimar el precio correspondiente a una altura "
+            "del gráfico. La precisión depende de que las lecturas OCR sean correctas."
         )
     else:
-        st.success(
-            "Escala matemática reconstruida a partir de los números leídos."
+        st.warning(error + " No mostraré precios inventados.")
+
+    st.markdown("### 3. Velas detectadas")
+    st.write(f"Se han separado aproximadamente **{len(velas)}** velas.")
+    if velas:
+        st.write(
+            "Colores detectados: "
+            f"{sum(c['color']=='alcista' for c in velas)} alcistas y "
+            f"{sum(c['color']=='bajista' for c in velas)} bajistas."
         )
 
-        zonas = buscar_zonas(imagen, escala)
-
-        st.write("### 3. Zonas visuales candidatas")
-
-        if zonas:
-            st.warning(
-                "Estas zonas proceden de concentraciones de píxeles coloreados. "
-                "No son soportes ni resistencias confirmados: pueden incluir "
-                "velas, Bollinger u otros elementos."
-            )
-
-            for i, z in enumerate(zonas, 1):
-                st.write(
-                    f"Zona {i}: precio aproximado "
-                    f"**{z['precio']:.2f}**"
-                )
-        else:
-            st.info("No se han localizado zonas visuales.")
-
-    st.write("### 4. Patrones de velas")
-
-    for patron in detectar_patrones_basicos(imagen):
-        st.write("• " + patron)
-
-    st.write("### 5. Bollinger y estocástico")
-
-    st.write(
-        "La imagen debe revisarse visualmente para comprobar la posición "
-        "del precio respecto a las bandas y la dirección de las dos líneas "
-        "del estocástico 10,3,3. Esta versión no mide sus valores de forma "
-        "automática."
-    )
-
-    st.write("### 6. Decisión")
-
-    st.error(
-        "ESPERAR CONFIRMACIÓN. Esta versión no genera entradas automáticas "
-        "fiables ni calcula un stop validado."
-    )
-
+    st.markdown("### 4. Patrones visuales candidatos")
+    for p in encontrados:
+        st.write("• " + p)
     st.caption(
-        "DAX: objetivo orientativo de 20 puntos. "
-        "NASDAQ 100: objetivo orientativo de 40 puntos. "
-        "No son objetivos garantizados."
+        "La detección de patrones en capturas es aproximada: el algoritmo puede "
+        "confundir mechas, cuerpos e indicadores. Confirma los patrones en XTB."
     )
 
-else:
-    st.info(
-        "Selecciona el mercado y sube una captura de 4 horas "
-        "para comenzar."
+    st.markdown("### 5. Bollinger y estocástico")
+    st.write(
+        "Comprueba la posición del precio respecto a las bandas y la dirección "
+        "del estocástico 10,3,3. Esta versión todavía no extrae con precisión "
+        "sus líneas ni sus valores desde la imagen."
     )
+
+    st.markdown("### 6. Decisión")
+    st.error(
+        "ESPERAR CONFIRMACIÓN. Esta versión no genera una señal automática "
+        "de entrada ni un stop fiable."
+    )
+    st.write(f"Objetivo de referencia: {objetivo} puntos. No está garantizado.")
+else:
+    st.info("Selecciona el mercado y sube una captura de 4 horas.")
 
 st.divider()
 st.caption(
-    "Horarios previstos: DAX 08:00 y 12:00 · "
-    "NASDAQ 100 16:00 y 20:00. "
-    "La captura se prepara cinco minutos antes."
+    "Horarios previstos: DAX 08:00 y 12:00 · NASDAQ 100 16:00 y 20:00. "
+    "La aplicación analiza la captura subida; no ejecuta operaciones."
 )
-
 
