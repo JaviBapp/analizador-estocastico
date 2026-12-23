@@ -55,14 +55,13 @@ def load_image(data: bytes):
     return ImageOps.exif_transpose(Image.open(BytesIO(data))).convert("RGB")
 
 def check_image(image):
+    # Se aceptan capturas verticales de móvil: no se recortan ni se deforman.
     width, height = image.size
-    if width < 500 or height < 300:
-        return "La captura tiene poca resolución. Sube una imagen más nítida y completa."
-    if width / max(height, 1) < 1.15:
-        return "La captura parece demasiado estrecha. Intenta incluir el gráfico completo."
+    if width < 300 or height < 300:
+        return "La captura tiene una resolución muy baja. Se ha conservado el archivo original."
     return (
-        "Imagen cargada correctamente. La lectura automática de indicadores todavía "
-        "requiere validación."
+        f"Captura completa conservada ({width} × {height} píxeles). "
+        "Puedes ampliarla para examinar los detalles."
     )
 
 def upload_image(record_id: str, filename: str, data: bytes) -> str:
@@ -319,7 +318,17 @@ def analysis_section(section):
                             pass
                         raise
                     st.success("Análisis y captura guardados en Supabase.")
-                    st.info(check_message)
+                    st.caption(check_message)
+                    # Vista previa completa: mantiene la proporción original de la captura.
+                    st.image(
+                        img,
+                        caption=f"Captura original: {image_file.name}",
+                        use_container_width=True,
+                    )
+                    st.caption(
+                        "La imagen se muestra ajustada al ancho de pantalla, sin recortarla "
+                        "ni estirarla. Pulsa sobre ella para verla ampliada."
+                    )
             except Exception as exc:
                 st.error(f"No se pudo guardar el análisis: {exc}")
 
