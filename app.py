@@ -43,7 +43,7 @@ except Exception as exc:
     CONNECTION_ERROR = str(exc)
 
 BUCKET = "trading-captures"
-RULE_VERSION = "supabase-base-0.2"
+RULE_VERSION = "supabase-training-0.3"
 
 # -------------------------------------------------------------------
 # UTILIDADES
@@ -319,16 +319,6 @@ def analysis_section(section):
                         raise
                     st.success("Análisis y captura guardados en Supabase.")
                     st.caption(check_message)
-                    # Vista previa completa: mantiene la proporción original de la captura.
-                    st.image(
-                        img,
-                        caption=f"Captura original: {image_file.name}",
-                        use_container_width=True,
-                    )
-                    st.caption(
-                        "La imagen se muestra ajustada al ancho de pantalla, sin recortarla "
-                        "ni estirarla. Pulsa sobre ella para verla ampliada."
-                    )
             except Exception as exc:
                 st.error(f"No se pudo guardar el análisis: {exc}")
 
@@ -534,6 +524,47 @@ with tab_stats:
                 f"faltaron {float(row['missed_points']):g} puntos · "
                 f"{row.get('outcome_reason') or 'Sin motivo'}"
             )
+
+    # Resumen descriptivo por hora para detectar franjas que merezcan revisión.
+    if stat_section == "4H":
+        st.markdown("#### Resultados por horario (4H)")
+        grouped = {}
+        for row in rows:
+            outcome = row.get("outcome")
+            if outcome not in ("Objetivo alcanzado", "Stop alcanzado", "Operación fallida"):
+                continue
+            instrument = row.get("instrument") or "Sin índice"
+            market_time = (row.get("market_time") or "Sin hora")[:5]
+            key = (instrument, market_time)
+            grouped.setdefault(key, {"objetivos": 0, "stops": 0, "fallidas": 0})
+            if outcome == "Objetivo alcanzado":
+                grouped[key]["objetivos"] += 1
+            elif outcome == "Stop alcanzado":
+                grouped[key]["stops"] += 1
+            else:
+                grouped[key]["fallidas"] += 1
+
+        grouped_rows = []
+        for (instrument, market_time), values in sorted(grouped.items()):
+            resolved = values["objetivos"] + values["stops"] + values["fallidas"]
+            rate = values["objetivos"] / resolved * 100 if resolved else 0
+            grouped_rows.append({
+                "Índice": instrument,
+                "Hora": market_time,
+                "Objetivos": values["objetivos"],
+                "Stops": values["stops"],
+                "Fallidas": values["fallidas"],
+                "Operaciones con resultado": resolved,
+                "% objetivos": f"{rate:.1f}%",
+            })
+        if grouped_rows:
+            st.dataframe(grouped_rows, use_container_width=True, hide_index=True)
+            st.caption(
+                "Es un resumen histórico, no una señal. No se extraen conclusiones de una franja "
+                "con pocas operaciones; conviene acumular al menos 10 resultados por grupo."
+            )
+        else:
+            st.info("Todavía no hay suficientes resultados registrados para comparar horarios.")
 
     st.markdown("#### Exportar historial")
     export_data = []
