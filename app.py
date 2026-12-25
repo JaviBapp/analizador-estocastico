@@ -43,7 +43,7 @@ except Exception as exc:
     CONNECTION_ERROR = str(exc)
 
 BUCKET = "trading-captures"
-RULE_VERSION = "supabase-training-0.4-daily-checklist"
+RULE_VERSION = "supabase-training-0.5-full-libraries"
 
 # -------------------------------------------------------------------
 # UTILIDADES
@@ -217,36 +217,212 @@ def analysis_section(section):
             "No se debe utilizar información posterior para decidir."
         )
 
-    if section == "1D":
-        with st.expander("📚 Biblioteca de reglas del análisis diario"):
-            st.markdown(
-                """
-                **Tendencia y estructura**
-                - Alcista: máximos y mínimos crecientes. Bajista: máximos y mínimos decrecientes.
-                - Lateral: precio oscilando entre zonas sin dirección clara.
+    # Bibliotecas de consulta independientes para cada marco temporal.
+    if section == "4H":
+        with st.expander("📚 Biblioteca completa de análisis 4H", expanded=False):
+            st.markdown("""
+### 1. Contexto y estructura del mercado
+- **Tendencia alcista:** secuencia de máximos y mínimos crecientes (HH/HL). Buscar largos en retrocesos; no comprar automáticamente cualquier vela verde.
+- **Tendencia bajista:** máximos y mínimos decrecientes (LH/LL). Buscar cortos en rebotes; no vender automáticamente cualquier vela roja.
+- **Rango/lateral:** máximos y mínimos repetidos entre soporte y resistencia. Priorizar extremos del rango y evitar perseguir el precio en el centro.
+- **Cambio de carácter (CHoCH):** primera ruptura relevante contra la estructura previa; alerta, no confirmación definitiva.
+- **BOS:** ruptura de un máximo/mínimo estructural en la dirección del movimiento; valorar cierre y continuidad.
+- Distinguir impulso, retroceso, consolidación, distribución y posible agotamiento. Una ruptura de estructura necesita contexto y cierre, no solo una mecha.
 
-                **Velas**
-                - Martillo: posible rechazo de precios bajos; gana valor cerca de soporte y tras caída.
-                - Estrella fugaz: posible rechazo de precios altos; gana valor cerca de resistencia y tras subida.
-                - Envolvente alcista/bajista: posible cambio de control entre compradores y vendedores.
-                - Doji: indecisión; por sí solo no confirma giro.
+### 2. Soportes, resistencias y niveles
+- Marcar zonas, no líneas milimétricas: varios giros, cierres y rechazos cercanos forman una zona.
+- Prioridad: máximos/mínimos del día anterior, semana anterior, sesión, rango visible, pivotes y zonas de congestión.
+- Un soporte puede convertirse en resistencia tras romperse (y viceversa).
+- Cuantos más rechazos independientes y más marcos temporales coincidan, más relevante puede ser la zona; no garantiza que aguante.
+- Distinguir ruptura real, barrida de liquidez (mecha que supera el nivel y vuelve), pullback/retest y falsa ruptura.
+- Evitar colocar entrada justo delante de una resistencia/soporte cercano que deje poco recorrido hasta el objetivo.
 
-                **Bollinger**
-                - Banda estrecha: compresión; no anticipa por sí sola la dirección de la ruptura.
-                - Rechazo en banda: necesita confirmación de vela, tendencia y niveles.
-                - Ruptura: comprobar cierre, continuidad y posible falsa ruptura.
+### 3. Velas japonesas y lectura de precio
+- **Marubozu / vela amplia:** dominio direccional; revisar si aparece tras movimiento extendido.
+- **Doji:** apertura y cierre próximos; equilibrio/indecisión, no señal aislada de giro.
+- **Martillo:** cuerpo pequeño y mecha inferior larga tras caída, preferiblemente en soporte; exige confirmación alcista.
+- **Hombre colgado:** forma similar tras subida; posible advertencia bajista, necesita confirmación.
+- **Martillo invertido:** tras caída puede avisar de intento comprador; confirmar después.
+- **Estrella fugaz:** mecha superior larga tras subida y cerca de resistencia; posible rechazo, no basta sola.
+- **Envolvente alcista/bajista:** cuerpo actual cubre el cuerpo previo; mayor interés en zona estructural.
+- **Harami:** cuerpo pequeño dentro del anterior; pausa/posible giro, requiere ruptura de confirmación.
+- **Pin bar / rechazo:** mecha dominante y cierre alejado del extremo rechazado.
+- **Estrella de la mañana/tarde:** secuencia de tres velas que puede señalar giro; valorar ubicación y cierres.
+- **Tres soldados blancos / tres cuervos negros:** continuidad potencial, pero cuidado con entrada tardía tras extensión.
+- **Inside bar:** rango contenido dentro de la vela anterior; compresión, ruptura aún por confirmar.
+- Leer siempre cuerpo, mechas, tamaño relativo, cierre, volumen si existe y ubicación. El nombre del patrón no predice por sí solo.
 
-                **Estocástico**
-                - Los cruces en sobrecompra/sobreventa no son señales suficientes por sí solos.
-                - En tendencias fuertes puede permanecer mucho tiempo en extremos.
-                - Buscar confluencia con estructura, velas y soportes/resistencias.
+### 4. Patrones chartistas
+- **Doble techo/suelo:** dos intentos fallidos en una zona; confirmación al romper el cuello.
+- **Triple techo/suelo:** varios rechazos; confirmar con pérdida/ruptura del nivel intermedio.
+- **Hombro-cabeza-hombro e invertido:** posible giro al romper la línea clavicular; medir objetivo solo como referencia.
+- **Triángulo ascendente/descendente/simétrico:** compresión entre niveles; la dirección no se presupone antes de la ruptura.
+- **Bandera y banderín:** pausa tras impulso; buscar ruptura en dirección del impulso, sin anticiparla.
+- **Cuña ascendente/descendente:** convergencia; puede anticipar pérdida de impulso, pero no es infalible.
+- **Rectángulo/rango:** operar extremos solo con confirmación; ruptura y retesteo son escenarios alternativos.
+- **Canal alcista/bajista:** extremos y línea media como referencias dinámicas.
+- Los patrones requieren proporciones razonables, contexto y confirmación; evitar forzar figuras en cualquier gráfico.
 
-                **Operativa nocturna**
-                - Evitar entradas si hay noticia importante o señales contradictorias.
-                - Considerar huecos de apertura, spread, financiación nocturna y liquidez.
-                - Un stop no garantiza ejecución al precio exacto si el mercado abre con gap.
-                """
-            )
+### 5. Bandas de Bollinger
+- Bandas habituales: media móvil de 20 periodos y desviación típica de 2; comprobar configuración real de la captura.
+- **Banda central:** referencia dinámica, no soporte/resistencia infalible.
+- **Bandas estrechas (squeeze):** volatilidad comprimida; anticipa posible expansión, no indica dirección.
+- **Expansión:** aumento de volatilidad; comprobar si acompaña tendencia o movimiento agotado.
+- **Caminata por banda:** en tendencia fuerte el precio puede apoyarse repetidamente en una banda; no operar contra ella solo por estar “sobrecomprado”.
+- **Rechazo de banda:** valorar cierre de vuelta al interior, vela, estructura y nivel cercano.
+- **Cierre fuera de banda:** puede ser continuación o falsa ruptura; esperar contexto/confirmación.
+- La distancia entre bandas expresa volatilidad, no objetivo de precio ni señal automática.
+
+### 6. Estocástico (configuración de referencia 10,3,3)
+- %K reacciona más rápido; %D suaviza. Confirmar que la captura usa realmente 10,3,3.
+- Zonas tradicionales: sobrecompra por encima de 80 y sobreventa por debajo de 20; no son órdenes automáticas.
+- Cruce alcista de %K sobre %D: impulso comprador potencial; más útil en retroceso y zona relevante.
+- Cruce bajista de %K bajo %D: impulso vendedor potencial; más útil en rebote y resistencia.
+- Pendiente, separación, velocidad y duración del giro importan más que un cruce aislado.
+- En tendencias fuertes puede permanecer mucho tiempo en extremos; no anticipar giro solo por 80/20.
+- **Divergencia alcista:** precio marca mínimo inferior y oscilador mínimo superior; alerta de pérdida de presión bajista.
+- **Divergencia bajista:** precio marca máximo superior y oscilador máximo inferior; alerta de pérdida de presión alcista.
+- La divergencia puede persistir y fallar; esperar ruptura/confirmación del precio.
+- Evitar contar el mismo dato dos veces: sobreventa y cruce alcista no son necesariamente dos pruebas independientes.
+
+### 7. Otros indicadores y herramientas
+- **Medias móviles (EMA/SMA 20, 50, 100, 200):** dirección, pendiente, cruces y zonas dinámicas; retrasadas y no soportes garantizados.
+- **RSI:** momentum y divergencias; sobrecompra/sobreventa dependen del régimen de tendencia.
+- **MACD:** relación entre medias, cruce de línea/señal e histograma; indicador retrasado, confirmar con precio.
+- **ADX/DMI:** fuerza de tendencia; ADX alto indica fuerza, no dirección por sí solo.
+- **ATR:** volatilidad media; ayuda a dimensionar stop y evitar stops demasiado estrechos. No predice dirección.
+- **Volumen:** expansión en ruptura puede aportar confirmación; revisar la calidad del volumen disponible en CFD/índice sintético.
+- **VWAP/pivotes/Fibonacci:** referencias auxiliares; no deben imponerse si no coinciden con estructura real.
+
+### 8. Lectura multi-temporal y plan de operación
+- Usar 1D para contexto, 4H para estructura y zona, y un marco inferior solo para afinar ejecución si está disponible.
+- No mezclar una señal contra tendencia diaria con una continuación 4H sin etiquetar el conflicto.
+- Antes de entrar: escenario, nivel de invalidación, stop técnico, objetivo antes del obstáculo, recorrido neto y relación beneficio/riesgo.
+- Objetivos de entrenamiento iniciales: **DAX +20 puntos** y **NASDAQ 100 +40 puntos**. No reducirlos por una muestra pequeña; evaluar con historial suficiente.
+- No forzar operación si el stop razonable queda demasiado lejos, el objetivo está bloqueado o la señal llega tarde.
+- Registrar también operaciones no tomadas, falsas rupturas y casos en que faltó poco para objetivo.
+
+### 9. Riesgo, sesiones y filtros
+- Identificar apertura europea/americana, solapamiento, menor liquidez y cambios de volatilidad; el horario no garantiza dirección.
+- Revisar calendario macro y resultados/eventos relevantes por cuenta propia: la aplicación no consulta noticias ni calendario en tiempo real.
+- Evitar perseguir velas extendidas, operar por aburrimiento o aumentar tamaño para recuperar pérdidas.
+- Definir riesgo monetario antes de entrar; tamaño de posición depende de distancia al stop y valor del punto del contrato.
+- Considerar spread, deslizamiento, comisiones, financiación y horarios del proveedor CFD.
+- Stop técnico debe invalidar la idea. Un stop no elimina gaps ni garantiza ejecución exacta.
+
+### 10. Lista de comprobación 4H
+1. ¿La imagen muestra velas, escala, Bollinger y estocástico completos y legibles?
+2. ¿Cuál es la estructura 1D y 4H: alcista, bajista o lateral?
+3. ¿Dónde están los soportes, resistencias y liquidez evidente?
+4. ¿El precio está en impulso, retroceso, rango o ruptura?
+5. ¿Qué cuentan vela, Bollinger y estocástico conjuntamente?
+6. ¿Hay divergencia, patrón confirmado o señales contradictorias?
+7. ¿Dónde queda invalidado el escenario y qué obstáculo hay antes del objetivo?
+8. Si falta información o la lectura no es clara: **ESPERAR**.
+
+**Límite:** esta biblioteca es material de consulta. La app guarda datos y observaciones; no interpreta automáticamente píxeles, no verifica cotizaciones y no genera una señal fiable por leer el nombre de un patrón.
+            """)
+    else:
+        with st.expander("📚 Biblioteca completa de análisis diario 1D y operativa nocturna", expanded=False):
+            st.markdown("""
+### 1. Función del gráfico diario
+- El 1D establece el contexto principal: tendencia, estructura, zonas mayores y volatilidad.
+- Si se analiza antes del cierre, la vela diaria está **incompleta** y puede cambiar de forma o borrar una señal. Diferenciar precio/vela en curso de cierre confirmado.
+- No usar datos de días posteriores al momento de decisión en entrenamientos retrospectivos (evitar sesgo de anticipación).
+- El escenario diario orienta la operación nocturna, pero no sustituye la comprobación de la sesión, liquidez y costes.
+
+### 2. Tendencia y estructura
+- Alcista: máximos y mínimos crecientes; bajista: decrecientes; lateral: oscilación entre zonas.
+- Identificar impulsos, retrocesos, consolidaciones, máximos/mínimos relevantes, BOS y CHoCH.
+- Una ruptura diaria confirmada requiere cierre/aceptación fuera de la zona; una mecha aislada puede ser barrida.
+- Distinguir tendencia primaria, corrección secundaria y ruido. Una corrección contra tendencia no siempre implica giro.
+- Analizar pendiente y posición respecto a EMA/SMA 20, 50, 100 y 200 como contexto, no como órdenes automáticas.
+
+### 3. Soportes, resistencias y zonas de decisión
+- Priorizar máximos/mínimos semanales y mensuales, cierres previos, zonas de congestión, gaps y pivotes visibles.
+- Delimitar zonas por grupos de cierres y rechazos; no asumir precisión de un solo precio.
+- Un nivel gana interés con confluencia multi-temporal, repetición y reacción clara; cada test puede debilitarlo.
+- Ruptura, cierre fuera, retesteo y aceptación son conceptos distintos. Distinguirlos de una falsa ruptura.
+- Calcular el espacio hasta el siguiente nivel: no entrar si la resistencia/soporte inmediata deja recorrido insuficiente.
+
+### 4. Velas japonesas y price action
+- Doji/spinning top: equilibrio o pausa; requiere contexto.
+- Martillo y martillo invertido: posible rechazo tras caída; esperar confirmación.
+- Hombre colgado y estrella fugaz: posible rechazo tras subida; no anticipar sin confirmación.
+- Envolvente alcista/bajista, harami, pin bar y vela de rechazo: valorar cuerpo, mecha, cierre y ubicación.
+- Estrella de la mañana/tarde, tres soldados blancos/tres cuervos negros: patrones de varias velas que pueden señalar cambio de control.
+- Marubozu y velas amplias: impulso, pero pueden aparecer al final de un movimiento extendido.
+- Inside bar: contracción; outside bar: expansión; ninguno determina por sí solo dirección.
+- Leer siempre el contexto previo, la zona, el tamaño relativo y si la vela está cerrada.
+
+### 5. Figuras chartistas
+- Doble/triple techo o suelo, hombro-cabeza-hombro e invertido: posibles giros tras romper el nivel de confirmación.
+- Triángulos simétricos/ascendentes/descendentes: compresión; esperar ruptura real.
+- Banderas/banderines: consolidación tras impulso; confirmar continuidad.
+- Cuñas, canales, rectángulos y rangos: describen estructura; no garantizan desenlace.
+- Medir objetivos de figuras solo como estimaciones, no como precios seguros. Evitar dibujar patrones retrospectivamente.
+
+### 6. Bollinger
+- Configuración habitual 20 periodos/2 desviaciones, pero verificar la del gráfico.
+- Banda central como media dinámica; bandas externas como referencia de volatilidad.
+- Squeeze: compresión y posible expansión sin dirección predeterminada.
+- Expansión y caminata por banda pueden acompañar tendencia; no vender por estar arriba ni comprar por estar abajo.
+- Rechazo, cierre fuera, vuelta al interior y retesteo deben leerse con estructura y velas.
+- Una banda tocada no es automáticamente soporte/resistencia ni señal de giro.
+
+### 7. Estocástico 10,3,3 y momentum
+- Confirmar parámetros, líneas %K/%D, escala y zona (80/20 de referencia).
+- Cruces, pendiente, separación, duración en extremos y ubicación respecto a estructura.
+- Divergencia alcista/bajista como aviso de pérdida de momentum, nunca como confirmación suficiente.
+- En tendencia fuerte el oscilador puede seguir en sobrecompra/sobreventa durante varias velas.
+- No confundir un cruce intradía de la vela diaria en curso con un cruce confirmado al cierre.
+
+### 8. Indicadores complementarios
+- RSI: momentum y divergencias; sus extremos cambian según régimen.
+- MACD: dirección/impulso y cruces; retraso inherente.
+- ADX/DMI: intensidad de tendencia, no dirección por ADX aislado.
+- ATR: volatilidad y planificación de stop/espacio; no predice el siguiente movimiento.
+- Medias móviles: tendencia y zonas dinámicas, con retraso.
+- Volumen: confirmar participación si el dato es representativo; el volumen de CFD puede no ser volumen centralizado.
+- Fibonacci, pivotes y VWAP: herramientas auxiliares; nunca sustituyen máximos/mínimos y niveles observados.
+
+### 9. Escenarios para decidir antes del cierre
+- **Largo potencial:** estructura alcista o giro confirmado en soporte, reacción compradora, momentum compatible y espacio hasta resistencia. Definir invalidación y coste total.
+- **Corto potencial:** estructura bajista o rechazo confirmado en resistencia, presión vendedora, momentum compatible y espacio hasta soporte.
+- **Esperar:** vela diaria sin cerrar que pueda cambiar, rango sin ventaja, indicadores enfrentados, nivel inmediato bloqueando recorrido, stop no defendible o evento de alto riesgo.
+- No convertir una puntuación mecánica en certeza. Una sola señal fuerte no compensa varios factores contradictorios.
+
+### 10. Riesgos específicos de mantener una posición durante la noche
+- **Gap:** la siguiente apertura puede quedar lejos del cierre; el precio puede saltar un stop.
+- **Stop y deslizamiento:** el stop puede ejecutarse peor que el nivel previsto; no garantiza el precio exacto.
+- **Spread:** puede ampliarse en cambios de sesión, noticias o baja liquidez y afectar entrada/salida.
+- **Financiación overnight/swap:** revisar tarifa, hora de corte, días de cargo múltiple y condiciones del proveedor.
+- **Calendario:** inflación, bancos centrales, empleo, PIB, resultados y acontecimientos geopolíticos pueden provocar movimientos bruscos. Esta app no consulta noticias ni calendario en directo.
+- **Horario del producto:** el índice de referencia y el CFD pueden tener horarios, pausas y liquidez diferentes.
+- **Tamaño y margen:** dimensionar según pérdida máxima asumible y distancia del stop; vigilar apalancamiento y riesgo de cierre por margen.
+- Si no se puede asumir un gap o no se conoce el coste de financiación, no mantener la operación abierta.
+
+### 11. Plan y registro
+- Anotar hora exacta de la captura, si la vela diaria está cerrada, escenario, nivel de entrada, stop, objetivo estructural y razón de invalidación.
+- Registrar hipótesis antes de conocer el resultado. No modificar retrospectivamente la señal.
+- Registrar objetivo, stop, no entrada, fallo, motivo y puntos que faltaron.
+- Evaluar por separado 1D y 4H, índice, hora, régimen de mercado y costes. No sacar conclusiones con pocas muestras.
+- La estadística histórica no garantiza resultados futuros.
+
+### 12. Lista de comprobación diaria
+1. ¿La vela diaria está cerrada o sigue formándose?
+2. ¿Cuál es la tendencia/estructura semanal y diaria?
+3. ¿Qué zonas mayores están por encima y por debajo?
+4. ¿La vela y el patrón están confirmados o solo en formación?
+5. ¿Bollinger y estocástico confirman, contradicen o no aportan?
+6. ¿Hay divergencia, ruptura, retesteo o falsa ruptura?
+7. ¿Qué noticias/eventos hay antes de la siguiente sesión y qué gap podría producirse?
+8. ¿Se conocen spread, financiación, horario y distancia de stop?
+9. ¿Hay recorrido suficiente hasta el siguiente obstáculo?
+10. Si una respuesta esencial es desconocida: **ESPERAR / NO OPERAR**.
+
+**Límite:** la biblioteca es una referencia técnica amplia, no una conexión a “todo Internet”. La app no lee automáticamente la imagen ni consulta noticias, precios, calendario o condiciones de XTB. Las decisiones requieren verificación y pueden resultar incorrectas.
+            """)
 
     with st.form(f"form_{section}", clear_on_submit=False):
         col1, col2 = st.columns(2)
@@ -769,8 +945,8 @@ with tab_stats:
 
 st.divider()
 st.caption(
-    "Versión de registro y entrenamiento conectada a Supabase. El apartado diario incorpora "
-    "una evaluación asistida por reglas a partir de las observaciones introducidas por el usuario; "
-    "todavía no interpreta automáticamente la captura. No hay conexión directa con XTB ni "
-    "cotizaciones en tiempo real. Las decisiones son experimentales y deben validarse."
+    "Versión de registro y entrenamiento conectada a Supabase, con bibliotecas técnicas independientes "
+    "para 4H y 1D. La biblioteca es material de consulta: la app todavía no interpreta automáticamente "
+    "la captura ni consulta XTB, cotizaciones o noticias en tiempo real. Las decisiones son experimentales "
+    "y deben validarse."
 )
