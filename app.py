@@ -43,7 +43,7 @@ except Exception as exc:
     CONNECTION_ERROR = str(exc)
 
 BUCKET = "trading-captures"
-RULE_VERSION = "supabase-training-0.3"
+RULE_VERSION = "supabase-training-0.4-daily-checklist"
 
 # -------------------------------------------------------------------
 # UTILIDADES
@@ -140,6 +140,8 @@ def display_analysis_card(row):
         st.write(f"Entrada: {row['entry_level']}")
     if row.get("target_points") is not None:
         st.write(f"Objetivo inicial: +{float(row['target_points']):g} puntos")
+    elif row.get("section") == "1D":
+        st.write("Objetivo: según niveles del gráfico diario (sin objetivo fijo).")
     if row.get("stop_level"):
         st.write(f"Stop: {row['stop_level']}")
     if row.get("reasoning"):
@@ -215,6 +217,37 @@ def analysis_section(section):
             "No se debe utilizar información posterior para decidir."
         )
 
+    if section == "1D":
+        with st.expander("📚 Biblioteca de reglas del análisis diario"):
+            st.markdown(
+                """
+                **Tendencia y estructura**
+                - Alcista: máximos y mínimos crecientes. Bajista: máximos y mínimos decrecientes.
+                - Lateral: precio oscilando entre zonas sin dirección clara.
+
+                **Velas**
+                - Martillo: posible rechazo de precios bajos; gana valor cerca de soporte y tras caída.
+                - Estrella fugaz: posible rechazo de precios altos; gana valor cerca de resistencia y tras subida.
+                - Envolvente alcista/bajista: posible cambio de control entre compradores y vendedores.
+                - Doji: indecisión; por sí solo no confirma giro.
+
+                **Bollinger**
+                - Banda estrecha: compresión; no anticipa por sí sola la dirección de la ruptura.
+                - Rechazo en banda: necesita confirmación de vela, tendencia y niveles.
+                - Ruptura: comprobar cierre, continuidad y posible falsa ruptura.
+
+                **Estocástico**
+                - Los cruces en sobrecompra/sobreventa no son señales suficientes por sí solos.
+                - En tendencias fuertes puede permanecer mucho tiempo en extremos.
+                - Buscar confluencia con estructura, velas y soportes/resistencias.
+
+                **Operativa nocturna**
+                - Evitar entradas si hay noticia importante o señales contradictorias.
+                - Considerar huecos de apertura, spread, financiación nocturna y liquidez.
+                - Un stop no garantiza ejecución al precio exacto si el mercado abre con gap.
+                """
+            )
+
     with st.form(f"form_{section}", clear_on_submit=False):
         col1, col2 = st.columns(2)
         with col1:
@@ -237,15 +270,97 @@ def analysis_section(section):
             )
 
         st.markdown("**Registro del análisis**")
-        st.caption(
-            "Esta versión guarda la captura y la decisión. No emite una entrada automática: "
-            "la lectura de Bollinger, estocástico, velas y escala todavía no está validada."
-        )
-        decision = st.selectbox(
-            "Decisión del análisis",
-            ["Pendiente de lectura", "Largo", "Corto", "Esperar confirmación", "No operar"],
-            key=f"decision_{section}",
-        )
+        if section == "1D":
+            st.info(
+                "Estrategia nocturna: evaluación previa al cierre para decidir si existe "
+                "un escenario largo, corto o si es mejor no entrar. La recomendación se "
+                "calcula con las lecturas que introduzcas; todavía no interpreta la foto por sí sola."
+            )
+            st.markdown("**Lectura del gráfico diario**")
+            trend = st.selectbox(
+                "Tendencia principal",
+                ["No identificada", "Alcista", "Bajista", "Lateral"],
+                key="daily_trend",
+            )
+            bollinger = st.selectbox(
+                "Precio respecto a Bollinger",
+                [
+                    "No identificado",
+                    "Por encima de la banda central",
+                    "Por debajo de la banda central",
+                    "Rechazo en banda superior",
+                    "Rechazo en banda inferior",
+                    "Bandas estrechas / compresión",
+                    "Ruptura de banda",
+                ],
+                key="daily_bollinger",
+            )
+            stochastic = st.selectbox(
+                "Estocástico 10,3,3",
+                [
+                    "No identificado",
+                    "Cruce alcista / giro al alza",
+                    "Cruce bajista / giro a la baja",
+                    "Subiendo",
+                    "Bajando",
+                    "Sobrecompra",
+                    "Sobreventa",
+                    "Divergencia posible",
+                ],
+                key="daily_stochastic",
+            )
+            candle = st.selectbox(
+                "Patrón de la última vela diaria",
+                [
+                    "No identificado",
+                    "Vela alcista amplia",
+                    "Vela bajista amplia",
+                    "Martillo",
+                    "Martillo invertido",
+                    "Estrella fugaz",
+                    "Envolvente alcista",
+                    "Envolvente bajista",
+                    "Doji / indecisión",
+                ],
+                key="daily_candle",
+            )
+            levels = st.selectbox(
+                "Situación respecto a soportes y resistencias",
+                [
+                    "No identificada",
+                    "Cerca de soporte",
+                    "Cerca de resistencia",
+                    "Ruptura confirmada de resistencia",
+                    "Ruptura confirmada de soporte",
+                    "Entre niveles, con recorrido disponible",
+                ],
+                key="daily_levels",
+            )
+            overnight_risk = st.selectbox(
+                "Riesgo conocido para la noche",
+                [
+                    "No revisado",
+                    "Sin evento relevante conocido",
+                    "Hay noticia / evento importante",
+                ],
+                key="daily_overnight_risk",
+            )
+            st.caption(
+                "La puntuación es una primera ayuda basada en tus observaciones, no una "
+                "predicción ni una lectura automática de la imagen. Si no reconoces un elemento, "
+                "déjalo en «No identificado»."
+            )
+            decision = "Pendiente de lectura"
+        else:
+            st.caption(
+                "Esta versión guarda la captura y la decisión. No emite una entrada automática: "
+                "la lectura de Bollinger, estocástico, velas y escala todavía no está validada."
+            )
+            decision = st.selectbox(
+                "Decisión del análisis",
+                ["Pendiente de lectura", "Largo", "Corto", "Esperar confirmación", "No operar"],
+                key=f"decision_{section}",
+            )
         entry_level = st.text_input(
             "Nivel de entrada (si se conoce)",
             key=f"entry_{section}",
@@ -256,8 +371,11 @@ def analysis_section(section):
             key=f"stop_{section}",
             placeholder="Dejar vacío si no hay stop fiable",
         )
-        target = get_target(instrument)
-        st.write(f"Objetivo inicial asignado: **+{target:g} puntos**")
+        target = get_target(instrument) if section == "4H" else None
+        if section == "4H":
+            st.write(f"Objetivo inicial asignado: **+{target:g} puntos**")
+        else:
+            st.write("Objetivo diario: se definirá según los niveles reales del gráfico; no se fuerza un número fijo de puntos.")
         reasoning = st.text_area(
             "Observaciones del análisis",
             key=f"reason_{section}",
@@ -268,6 +386,61 @@ def analysis_section(section):
         )
 
     if submitted:
+        daily_score = None
+        daily_details = ""
+        if section == "1D":
+            long_score = 0
+            short_score = 0
+
+            if trend == "Alcista":
+                long_score += 2
+            elif trend == "Bajista":
+                short_score += 2
+
+            if bollinger in ("Por encima de la banda central", "Rechazo en banda inferior"):
+                long_score += 1
+            elif bollinger in ("Por debajo de la banda central", "Rechazo en banda superior"):
+                short_score += 1
+
+            if stochastic in ("Cruce alcista / giro al alza", "Subiendo", "Sobreventa"):
+                long_score += 1
+            elif stochastic in ("Cruce bajista / giro a la baja", "Bajando", "Sobrecompra"):
+                short_score += 1
+
+            if candle in ("Vela alcista amplia", "Martillo", "Envolvente alcista"):
+                long_score += 1
+            elif candle in ("Vela bajista amplia", "Estrella fugaz", "Envolvente bajista"):
+                short_score += 1
+
+            if levels in ("Cerca de soporte", "Ruptura confirmada de resistencia"):
+                long_score += 1
+            elif levels in ("Cerca de resistencia", "Ruptura confirmada de soporte"):
+                short_score += 1
+
+            if trend == "Lateral":
+                long_score -= 1
+                short_score -= 1
+
+            daily_score = long_score - short_score
+            if overnight_risk == "Hay noticia / evento importante":
+                decision = "Esperar confirmación"
+            elif long_score >= 4 and long_score - short_score >= 2:
+                decision = "Largo"
+            elif short_score >= 4 and short_score - long_score >= 2:
+                decision = "Corto"
+            else:
+                decision = "Esperar confirmación"
+
+            daily_details = (
+                f"Evaluación diaria asistida (no visión automática): "
+                f"puntuación largo={long_score}, corto={short_score}, "
+                f"balance={daily_score}. Tendencia={trend}; Bollinger={bollinger}; "
+                f"Estocástico={stochastic}; Vela={candle}; Niveles={levels}; "
+                f"Riesgo nocturno={overnight_risk}. "
+                f"Resultado de reglas: {decision}."
+            )
+            reasoning = (reasoning.strip() + "\n\n" + daily_details).strip()
+
         if image_file is None:
             st.error("Primero tienes que subir una captura.")
         else:
@@ -596,8 +769,8 @@ with tab_stats:
 
 st.divider()
 st.caption(
-    "Versión de registro y entrenamiento conectada a Supabase. La lectura automática de "
-    "indicadores y la emisión de señales operativas siguen desactivadas hasta validar de "
-    "forma fiable Bollinger, estocástico, velas y escala de precios. No hay conexión directa "
-    "con XTB ni cotizaciones en tiempo real."
+    "Versión de registro y entrenamiento conectada a Supabase. El apartado diario incorpora "
+    "una evaluación asistida por reglas a partir de las observaciones introducidas por el usuario; "
+    "todavía no interpreta automáticamente la captura. No hay conexión directa con XTB ni "
+    "cotizaciones en tiempo real. Las decisiones son experimentales y deben validarse."
 )
