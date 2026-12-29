@@ -43,7 +43,7 @@ except Exception as exc:
     CONNECTION_ERROR = str(exc)
 
 BUCKET = "trading-captures"
-RULE_VERSION = "supabase-training-1.2-stochastic-expanded-window"
+RULE_VERSION = "supabase-training-1.3-wave-library-private-output"
 
 # -------------------------------------------------------------------
 # UTILIDADES
@@ -144,7 +144,7 @@ def display_analysis_card(row):
         st.write("Objetivo: según niveles del gráfico diario (sin objetivo fijo).")
     if row.get("stop_level"):
         st.write(f"Stop: {row['stop_level']}")
-    if row.get("reasoning"):
+    if row.get("reasoning") and row.get("section") != "4H":
         st.write(row["reasoning"])
     if row.get("outcome_reason"):
         st.caption(f"Motivo: {row['outcome_reason']}")
@@ -349,14 +349,15 @@ def stochastic_only_analysis(image):
     y0, y1 = int(h*.04), int(h*.96)
     x0, x1 = int(w*.025), int(w*.975)
     cr,cg,cb = r[y0:y1,x0:x1],g[y0:y1,x0:x1],b[y0:y1,x0:x1]
-    blue = (cb > 85) & (cb > cr*1.18) & (cb > cg*1.05) & ((cb-cr)>28)
-    orange = (cr > 130) & (cg > 55) & (cr > cb*1.22) & (cg > cb*1.10) & ((cr-cb)>35)
+    # Tolerancia mayor para trazos antialias, grosor variable y escalado móvil.
+    blue = (cb > 70) & (cb > cr*1.12) & (cb > cg*1.02) & ((cb-cr)>15)
+    orange = (cr > 115) & (cg > 45) & (cr > cb*1.12) & (cg > cb*1.05) & ((cr-cb)>25)
 
     def trace(mask):
         vals=np.full(mask.shape[1],np.nan)
         for xx in range(mask.shape[1]):
             yy=np.flatnonzero(mask[:,xx])
-            if 0 < len(yy) <= 8:
+            if 0 < len(yy) <= 24:
                 vals[xx]=float(np.median(yy))
         good=np.flatnonzero(np.isfinite(vals))
         if len(good)<max(30,int(mask.shape[1]*.15)): return None
@@ -423,41 +424,108 @@ def stochastic_only_analysis(image):
         return highs,lows
     highs,lows=extrema(kv)
     score=0.0; reasons=[]
-    if sk>0.45: score+=1.2; reasons.append("%K asciende con pendiente apreciable")
-    elif sk<-.45: score-=1.2; reasons.append("%K desciende con pendiente apreciable")
-    if spread>3: score+=0.9; reasons.append("azul está por encima de naranja")
-    elif spread< -3: score-=0.9; reasons.append("azul está por debajo de naranja")
-    if delta>5: score+=0.7; reasons.append("recuperación reciente de la línea rápida")
-    elif delta< -5: score-=0.7; reasons.append("retroceso reciente de la línea rápida")
+    # Pendientes en una ventana amplia y en el tramo final: separa tendencia de giro reciente.
+    slope_k_100 = sk * 100.0
+    slope_d_100 = sd * 100.0
+    if slope_k_100 > 3.0:
+        score += 1.15; reasons.append("pendiente de %K claramente ascendente")
+    elif slope_k_100 < -3.0:
+        score -= 1.15; reasons.append("pendiente de %K claramente descendente")
+    if slope_d_100 > 2.0:
+        score += .65; reasons.append("pendiente de %D ascendente")
+    elif slope_d_100 < -2.0:
+        score -= .65; reasons.append("pendiente de %D descendente")
+    if spread>3:
+        score+=0.75; reasons.append("%K está por encima de %D")
+    elif spread< -3:
+        score-=0.75; reasons.append("%K está por debajo de %D")
+    if delta>5:
+        score+=0.65; reasons.append("%K recupera terreno en el tramo final")
+    elif delta< -5:
+        score-=0.65; reasons.append("%K pierde terreno en el tramo final")
     cross_up=(k[ix[-2]]<=d[ix[-2]] and k[ix[-1]]>d[ix[-1]])
     cross_dn=(k[ix[-2]]>=d[ix[-2]] and k[ix[-1]]<d[ix[-1]])
-    if cross_up: score+=1.0; reasons.append("cruce alcista visible al extremo derecho")
-    if cross_dn: score-=1.0; reasons.append("cruce bajista visible al extremo derecho")
-    if accel>2: score+=.35; reasons.append("aceleración positiva reciente")
-    elif accel< -2: score-=.35; reasons.append("aceleración negativa reciente")
-    if kv[-1]>=85 and sk<0: score-=.45; reasons.append("giro descendente desde zona alta")
-    elif kv[-1]<=15 and sk>0: score+=.45; reasons.append("giro ascendente desde zona baja")
-    if len(highs)>=2:
-        a,bp=highs[-2],highs[-1]
-        if bp[1]<a[1]-5: reasons.append("crestas descendentes: posible pérdida de impulso alcista")
-        elif bp[1]>a[1]+5: reasons.append("crestas ascendentes: impulso creciente")
-    if len(lows)>=2:
-        a,bp=lows[-2],lows[-1]
-        if bp[1]>a[1]+5: reasons.append("valles ascendentes: recuperación de presión compradora")
-        elif bp[1]<a[1]-5: reasons.append("valles descendentes: presión bajista creciente")
+    if cross_up:
+        score+=1.0; reasons.append("cruce alcista reciente de %K sobre %D")
+    if cross_dn:
+        score-=1.0; reasons.append("cruce bajista reciente de %K bajo %D")
+    if accel>2:
+        score+=.35; reasons.append("aceleración alcista reciente")
+    elif accel< -2:
+        score-=.35; reasons.append("aceleración bajista reciente")
+    if kv[-1]>=85 and slope_k_100<0:
+        score-=.45; reasons.append("onda gira hacia abajo desde zona de sobrecompra")
+    elif kv[-1]<=15 and slope_k_100>0:
+        score+=.45; reasons.append("onda gira hacia arriba desde zona de sobreventa")
+
+    # Biblioteca geométrica aplicada a la serie reconstruida.
+    full_k = k[ids]
+    def pivots(series, radius=4, min_move=5.0):
+        peaks=[]; troughs=[]
+        for j in range(radius, len(series)-radius):
+            win=series[j-radius:j+radius+1]
+            if series[j] >= np.max(win) and series[j]-np.min(win) >= min_move:
+                peaks.append((j,float(series[j])))
+            if series[j] <= np.min(win) and np.max(win)-series[j] >= min_move:
+                troughs.append((j,float(series[j])))
+        return peaks,troughs
+    all_peaks, all_troughs = pivots(full_k)
+    if len(all_peaks)>=2:
+        p0,p1=all_peaks[-2],all_peaks[-1]
+        if p1[1] > p0[1]+4:
+            reasons.append("crestas ascendentes: máximos de onda crecientes"); score += .25
+        elif p1[1] < p0[1]-4:
+            reasons.append("crestas descendentes: máximos de onda decrecientes"); score -= .25
+        else:
+            reasons.append("doble techo aproximado / crestas de altura similar")
+    if len(all_troughs)>=2:
+        t0,t1=all_troughs[-2],all_troughs[-1]
+        if t1[1] > t0[1]+4:
+            reasons.append("valles ascendentes: mínimos de onda crecientes"); score += .35
+        elif t1[1] < t0[1]-4:
+            reasons.append("valles descendentes: mínimos de onda decrecientes"); score -= .35
+        else:
+            reasons.append("doble suelo aproximado / valles de altura similar")
     amp=float(np.nanpercentile(kv,90)-np.nanpercentile(kv,10))
-    if amp<12: reasons.append("onda comprimida: poca amplitud, riesgo de señal débil")
-    elif amp>55: reasons.append("onda amplia: oscilación intensa; vigilar posible sobreextensión")
-    # Clasificación deliberadamente conservadora: zona extrema sola no determina giro.
-    if score>=2.0:
-        decision="ALCISTA"
-    elif score<=-2.0:
-        decision="BAJISTA"
-    else:
-        decision="ESPERAR"
+    if amp<12:
+        reasons.append("onda comprimida y de amplitud baja: riesgo de lateralidad"); score *= .82
+    elif amp>55:
+        reasons.append("onda amplia: oscilación intensa y posible sobreextensión")
+    if len(full_k)>=40:
+        half=len(full_k)//2
+        amp_old=float(np.nanpercentile(full_k[:half],90)-np.nanpercentile(full_k[:half],10))
+        amp_new=float(np.nanpercentile(full_k[half:],90)-np.nanpercentile(full_k[half:],10))
+        if amp_old>1:
+            ratio=amp_new/amp_old
+            if ratio>1.25: reasons.append("amplitud creciente: expansión de las oscilaciones")
+            elif ratio<.75: reasons.append("amplitud decreciente: compresión de las oscilaciones")
+
+    # Autocorrelación y Fourier caracterizan ciclos, sin convertirlos en certeza.
+    cycle_note = "ciclo no estimable"
+    if len(full_k)>=60:
+        series=np.nan_to_num(full_k-np.nanmean(full_k))
+        max_lag=min(len(series)//3, max(8, len(series)//2))
+        ac=[]
+        for lag in range(5,max_lag):
+            a=series[:-lag]; b2=series[lag:]
+            if np.std(a)>1e-6 and np.std(b2)>1e-6:
+                ac.append((float(np.corrcoef(a,b2)[0,1]),lag))
+        if ac:
+            best=max(ac,key=lambda z:z[0])
+            cycle_note=(f"periodicidad aproximada: {best[1]} muestras, autocorrelación {best[0]:.2f}"
+                        if best[0]>.35 else "sin ciclo repetitivo dominante claro")
+        spectrum=np.abs(np.fft.rfft(series))
+        if len(spectrum)>3:
+            spectrum[0]=0; dom=int(np.argmax(spectrum))
+            reasons.append(f"componente dominante de Fourier: frecuencia relativa {dom/max(1,len(series)-1):.3f}")
+    reasons.append(cycle_note)
+
+    if score>=2.0: decision="ALCISTA"
+    elif score<=-2.0: decision="BAJISTA"
+    else: decision="ESPERAR"
     strength=abs(score)
-    confidence="Media" if strength>=3.0 and len(reasons)>=3 else "Baja"
-    if decision=="ESPERAR": confidence="Baja / señales mixtas"
+    confidence="Confluencia alta (sin calibrar)" if strength>=3.0 and len(reasons)>=4 else "Confluencia limitada"
+    if decision=="ESPERAR": confidence="Señales mixtas o insuficientes"
     # Dibujo de trazas reconstruidas para auditar lo que detectó el programa.
     for level in (20,50,80):
         yy=int(y0+ph*(1-level/100)); draw.line((x0,yy,x1,yy),fill=(115,115,115),width=1)
@@ -467,14 +535,14 @@ def stochastic_only_analysis(image):
             xx=int(x0+j); yy=int(y0+ph*(1-series[j]/100)); pts.append((xx,yy))
         if len(pts)>1: draw.line(pts,fill=color,width=3)
     paint(k,(30,145,255)); paint(d,(255,145,25))
-    lines=[f"PREDICCIÓN EXPERIMENTAL PRÓXIMA VELA 4H: {decision}",
-           f"Confianza cualitativa: {confidence} (no es una probabilidad calibrada)",
-           f"Última lectura aproximada: %K {kv[-1]:.1f} · %D {dv[-1]:.1f} · amplitud reciente {amp:.1f}/100.",
-           f"Pendiente %K: {sk:+.2f} · pendiente %D: {sd:+.2f} · aceleración aproximada: {accel:+.2f}.",
-           "Rasgos detectados:"]
-    lines += ["• "+x for x in reasons[:8]] if reasons else ["• No hay rasgos direccionales suficientes."]
-    lines.append("La predicción estima sesgo del oscilador para la siguiente vela 4H; no calcula puntos de precio ni garantiza dirección.")
-    lines.append("Si la captura no es realmente de un estocástico 4H, cambia el horizonte interpretado.")
+    lines=[f"SEÑAL INTERNA PARA LA PRÓXIMA VELA 4H: {decision}",
+           f"Confluencia interna: {confidence} (no equivale a probabilidad de acierto).",
+           f"Lectura estimada: %K {kv[-1]:.1f} · %D {dv[-1]:.1f} · amplitud {amp:.1f}/100.",
+           f"Pendiente normalizada por 100 píxeles: %K {slope_k_100:+.2f} · %D {slope_d_100:+.2f}; aceleración {accel:+.2f}.",
+           "Análisis interno de ondas y patrones:"]
+    lines += ["• "+x for x in reasons] if reasons else ["• No hay rasgos direccionales suficientes."]
+    lines.append("La señal se basa solo en el estocástico de la imagen. No verifica divergencias reales con el precio ni anticipa noticias, gaps o cambios bruscos.")
+    lines.append("No existe predicción exacta garantizada; la señal debe validarse con resultados históricos.")
     return "\n".join(lines),annotated,decision,confidence
 
 
@@ -859,7 +927,7 @@ Amplitud creciente:    /\   /\    /\  expansión""")
                 type=["png", "jpg", "jpeg", "webp"],
                 key=f"image_{section}",
             )
-            st.caption("4H: puedes subir únicamente el panel del estocástico, con sus dos líneas completas y escala 0–100. Usa el gráfico configurado en 4H y el estocástico 10,3,3. La app estudia la próxima vela de cuatro horas.")
+            st.caption("4H: sube la captura ampliada del estocástico, con las dos líneas y sus datos visibles en la esquina superior izquierda si aparecen. El análisis detallado queda interno; aquí solo verás la dirección estimada de la próxima vela.")
 
         st.markdown("**Registro del análisis**")
         if section == "1D":
@@ -1084,12 +1152,13 @@ Amplitud creciente:    /\   /\    /\  expansión""")
                         raise
                     st.success("Análisis y captura guardados en Supabase.")
                     if section == "4H":
-                        st.subheader(f"Predicción para la próxima vela 4H: {decision}")
-                        st.caption(f"Confianza cualitativa: {auto_confidence}. No es un porcentaje de acierto validado.")
-                    st.markdown("**Comprobación visual de las líneas detectadas**")
-                    st.image(marked_image, use_container_width=True)
-                    st.text(vision_report)
-                    st.caption(check_message)
+                        st.subheader(f"PRÓXIMA VELA 4 HORAS: {decision}")
+                        st.caption("El análisis detallado de ondas y patrones queda guardado internamente.")
+                    else:
+                        st.markdown("**Comprobación visual**")
+                        st.image(marked_image, use_container_width=True)
+                        st.text(vision_report)
+                        st.caption(check_message)
             except Exception as exc:
                 st.error(f"No se pudo guardar el análisis: {exc}")
 
