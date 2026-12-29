@@ -43,7 +43,7 @@ except Exception as exc:
     CONNECTION_ERROR = str(exc)
 
 BUCKET = "trading-captures"
-RULE_VERSION = "supabase-training-1.0-stochastic-wave-analysis"
+RULE_VERSION = "supabase-training-1.1-stochastic-only-4h-forecast"
 
 # -------------------------------------------------------------------
 # UTILIDADES
@@ -325,6 +325,228 @@ def visual_diagnostics(image, current_price=None, last_candle_low=None):
     lines.append("LECTURA: usar las ondas para estimar impulso, agotamiento y posibles giros; confirmar siempre con las velas y la tendencia del precio. No es una predicción segura ni una señal automática.")
     return "\n".join(lines), annotated
 
+
+
+def stochastic_only_analysis(image):
+    """Lectura heurística de una captura que contiene SOLO el panel estocástico.
+
+    Reconstruye trazos azul/naranja a partir de píxeles. La salida es una
+    clasificación experimental para la próxima vela 4H, nunca una garantía.
+    """
+    import numpy as np
+    from PIL import ImageDraw
+
+    img = image.convert("RGB")
+    arr = np.asarray(img, dtype=np.uint8)
+    h, w, _ = arr.shape
+    annotated = img.copy()
+    draw = ImageDraw.Draw(annotated)
+    if h < 180 or w < 350:
+        return "NO CONCLUYENTE: captura demasiado pequeña.", annotated, "ESPERAR", "No evaluable"
+
+    r, g, b = arr[:,:,0], arr[:,:,1], arr[:,:,2]
+    # En una captura aislada el panel ocupa casi toda la imagen.
+    y0, y1 = int(h*.04), int(h*.96)
+    x0, x1 = int(w*.025), int(w*.975)
+    cr,cg,cb = r[y0:y1,x0:x1],g[y0:y1,x0:x1],b[y0:y1,x0:x1]
+    blue = (cb > 85) & (cb > cr*1.18) & (cb > cg*1.05) & ((cb-cr)>28)
+    orange = (cr > 130) & (cg > 55) & (cr > cb*1.22) & (cg > cb*1.10) & ((cr-cb)>35)
+
+    def trace(mask):
+        vals=np.full(mask.shape[1],np.nan)
+        for xx in range(mask.shape[1]):
+            yy=np.flatnonzero(mask[:,xx])
+            if 0 < len(yy) <= 8:
+                vals[xx]=float(np.median(yy))
+        good=np.flatnonzero(np.isfinite(vals))
+        if len(good)<max(30,int(mask.shape[1]*.15)): return None
+        # Interpolar solo huecos pequeños; no reconstruir zonas ausentes extensas.
+        for a,z in zip(good[:-1],good[1:]):
+            if z-a<=10:
+                vals[a:z+1]=np.interp(np.arange(a,z+1),[a,z],[vals[a],vals[z]])
+        # suavizado mediano
+        out=vals.copy()
+        for j in np.flatnonzero(np.isfinite(vals)):
+            win=vals[max(0,j-2):min(len(vals),j+3)]
+            win=win[np.isfinite(win)]
+            if len(win): out[j]=np.median(win)
+        return out
+
+    ky,dy=trace(blue),trace(orange)
+    if ky is None or dy is None:
+        msg=("NO CONCLUYENTE: no puedo separar con seguridad las dos líneas. "
+             "Necesito que el estocástico se vea grande, con línea azul y naranja diferenciadas, "
+             "sin taparlas con menús ni cursores.")
+        return msg,annotated,"ESPERAR","No evaluable"
+
+    ph=y1-y0
+    k=100*(ph-ky)/ph
+    d=100*(ph-dy)/ph
+    valid=np.isfinite(k)&np.isfinite(d)
+    ids=np.flatnonzero(valid)
+    if len(ids)<35:
+        return "NO CONCLUYENTE: hay menos de 35 puntos legibles de ambas líneas.",annotated,"ESPERAR","No evaluable"
+    end=int(ids[-1]); start=int(ids[0])
+    # No usar el futuro: todas las medidas terminan en el último píxel observado.
+    n=min(35,end-start+1)
+    ix=np.arange(end-n+1,end+1)
+    ix=ix[valid[ix]]
+    if len(ix)<20:
+        return "NO CONCLUYENTE: tramo final insuficiente.",annotated,"ESPERAR","No evaluable"
+    kv=k[ix]; dv=d[ix]
+    def slope(a):
+        x=np.arange(len(a),dtype=float)
+        return float(np.polyfit(x,a,1)[0])
+    sk,sd=slope(kv),slope(dv)
+    spread=float(kv[-1]-dv[-1])
+    delta=float(kv[-1]-kv[-min(6,len(kv))])
+    prev_delta=float(kv[-min(6,len(kv))]-kv[-min(11,len(kv))]) if len(kv)>=11 else delta
+    accel=delta-prev_delta
+    # Pivotes locales sobre la serie K; los pivotes tardíos solo se consideran confirmados si ya son visibles.
+    def extrema(a, radius=4):
+        highs=[]; lows=[]
+        for j in range(radius,len(a)-radius):
+            win=a[j-radius:j+radius+1]
+            if a[j]>=np.max(win) and a[j]-np.min(win)>=7: highs.append((j,float(a[j])))
+            if a[j]<=np.min(win) and np.max(win)-a[j]>=7: lows.append((j,float(a[j])))
+        return highs,lows
+    highs,lows=extrema(kv)
+    score=0.0; reasons=[]
+    if sk>0.45: score+=1.2; reasons.append("%K asciende con pendiente apreciable")
+    elif sk<-.45: score-=1.2; reasons.append("%K desciende con pendiente apreciable")
+    if spread>3: score+=0.9; reasons.append("azul está por encima de naranja")
+    elif spread< -3: score-=0.9; reasons.append("azul está por debajo de naranja")
+    if delta>5: score+=0.7; reasons.append("recuperación reciente de la línea rápida")
+    elif delta< -5: score-=0.7; reasons.append("retroceso reciente de la línea rápida")
+    cross_up=(k[ix[-2]]<=d[ix[-2]] and k[ix[-1]]>d[ix[-1]])
+    cross_dn=(k[ix[-2]]>=d[ix[-2]] and k[ix[-1]]<d[ix[-1]])
+    if cross_up: score+=1.0; reasons.append("cruce alcista visible al extremo derecho")
+    if cross_dn: score-=1.0; reasons.append("cruce bajista visible al extremo derecho")
+    if accel>2: score+=.35; reasons.append("aceleración positiva reciente")
+    elif accel< -2: score-=.35; reasons.append("aceleración negativa reciente")
+    if kv[-1]>=85 and sk<0: score-=.45; reasons.append("giro descendente desde zona alta")
+    elif kv[-1]<=15 and sk>0: score+=.45; reasons.append("giro ascendente desde zona baja")
+    if len(highs)>=2:
+        a,bp=highs[-2],highs[-1]
+        if bp[1]<a[1]-5: reasons.append("crestas descendentes: posible pérdida de impulso alcista")
+        elif bp[1]>a[1]+5: reasons.append("crestas ascendentes: impulso creciente")
+    if len(lows)>=2:
+        a,bp=lows[-2],lows[-1]
+        if bp[1]>a[1]+5: reasons.append("valles ascendentes: recuperación de presión compradora")
+        elif bp[1]<a[1]-5: reasons.append("valles descendentes: presión bajista creciente")
+    amp=float(np.nanpercentile(kv,90)-np.nanpercentile(kv,10))
+    if amp<12: reasons.append("onda comprimida: poca amplitud, riesgo de señal débil")
+    elif amp>55: reasons.append("onda amplia: oscilación intensa; vigilar posible sobreextensión")
+    # Clasificación deliberadamente conservadora: zona extrema sola no determina giro.
+    if score>=2.0:
+        decision="ALCISTA"
+    elif score<=-2.0:
+        decision="BAJISTA"
+    else:
+        decision="ESPERAR"
+    strength=abs(score)
+    confidence="Media" if strength>=3.0 and len(reasons)>=3 else "Baja"
+    if decision=="ESPERAR": confidence="Baja / señales mixtas"
+    # Dibujo de trazas reconstruidas para auditar lo que detectó el programa.
+    for level in (20,50,80):
+        yy=int(y0+ph*(1-level/100)); draw.line((x0,yy,x1,yy),fill=(115,115,115),width=1)
+    def paint(series,color):
+        pts=[]
+        for j in ix:
+            xx=int(x0+j); yy=int(y0+ph*(1-series[j]/100)); pts.append((xx,yy))
+        if len(pts)>1: draw.line(pts,fill=color,width=3)
+    paint(k,(30,145,255)); paint(d,(255,145,25))
+    lines=[f"PREDICCIÓN EXPERIMENTAL PRÓXIMA VELA 4H: {decision}",
+           f"Confianza cualitativa: {confidence} (no es una probabilidad calibrada)",
+           f"Última lectura aproximada: %K {kv[-1]:.1f} · %D {dv[-1]:.1f} · amplitud reciente {amp:.1f}/100.",
+           f"Pendiente %K: {sk:+.2f} · pendiente %D: {sd:+.2f} · aceleración aproximada: {accel:+.2f}.",
+           "Rasgos detectados:"]
+    lines += ["• "+x for x in reasons[:8]] if reasons else ["• No hay rasgos direccionales suficientes."]
+    lines.append("La predicción estima sesgo del oscilador para la siguiente vela 4H; no calcula puntos de precio ni garantiza dirección.")
+    lines.append("Si la captura no es realmente de un estocástico 4H, cambia el horizonte interpretado.")
+    return "\n".join(lines),annotated,decision,confidence
+
+
+def wave_theory_text():
+    return """### Biblioteca de ondas y osciladores
+
+**1. Geometría de cada onda**
+- Senoidal/redondeada: giro progresivo; observar si las dos líneas acompañan el giro.
+- Puntiaguda: cambio rápido y brusco; puede reflejar impulso o ruido.
+- Achatada/meseta: persistencia en una zona; en tendencia fuerte no implica giro.
+- Asimétrica: subida y bajada con duraciones distintas; comparar pendiente y tiempo de cada fase.
+- Doble cresta / doble valle: dos intentos en zona similar; comprobar si el segundo impulso es menor o mayor.
+- Onda truncada: no alcanza el extremo del ciclo anterior; posible pérdida de fuerza, nunca confirmación aislada.
+
+**2. Amplitud y energía visual**
+- Amplitud creciente: oscilaciones cada vez más profundas; posible aumento de impulso.
+- Amplitud decreciente: compresión; puede preceder expansión, pero no indica su dirección.
+- Alternancia de ondas grandes y pequeñas: cambio de régimen o pausa.
+- Medir rango pico-valle, desviación, pendiente, aceleración y duración. Comparar ventanas de igual longitud.
+
+**3. Relación %K / %D**
+- %K rápida y %D suavizada: cruce alcista/bajista, separación, convergencia, cruce fallido y latencia.
+- Cruce con ambas líneas inclinadas en la misma dirección suele ser más coherente que cruce plano.
+- Separación creciente puede mostrar aceleración; convergencia puede avisar de pérdida de impulso.
+- Cruces repetidos en zona estrecha pueden ser ruido lateral.
+
+**4. Patrones clásicos del oscilador**
+- Divergencia alcista: precio hace mínimo inferior y oscilador mínimo superior.
+- Divergencia bajista: precio hace máximo superior y oscilador máximo inferior.
+- Fallo de oscilación: el indicador no confirma un nuevo extremo y gira antes; alerta de posible cambio.
+- Doble suelo/techo del oscilador, fallo de continuación, giro desde 20/80 y centro 50 como zona de equilibrio.
+- En una captura SOLO del estocástico no se puede verificar divergencia precio-oscilador: hace falta precio histórico sincronizado.
+
+**5. Matemática de señales**
+- Suavizado robusto, derivada (pendiente), segunda derivada (aceleración), amplitud, frecuencia y duración de ciclos.
+- Autocorrelación para estimar repetición; Fourier para componentes periódicas; wavelets para cambios locales de frecuencia/escala.
+- Detección de cambios de régimen y similitud entre fragmentos históricos.
+- Estas técnicas describen la señal pasada; no descubren una ley estable ni conocen el futuro.
+
+**6. Confirmaciones y trampas**
+- Sobrecompra/sobreventa no significan automáticamente caída/subida.
+- Una onda completa puede tardar varias velas; el indicador puede permanecer extremo en tendencia fuerte.
+- La captura aislada no contiene volumen, precio, soportes, noticias, spread ni estructura de mercado.
+- No se deben sumar como pruebas independientes varios rasgos que proceden de la misma línea matemática.
+
+**7. Validación necesaria**
+- Guardar cada pronóstico antes de conocer el resultado y evaluar la siguiente vela 4H.
+- Separar DAX/NASDAQ y no mezclar 4H con diario.
+- Medir acierto direccional, matriz de confusión, cobertura (cuántas veces no espera), rendimiento tras costes y resultados fuera de muestra.
+- No mostrar porcentajes de acierto hasta disponer de una muestra suficiente y evitar ajustar reglas a los mismos datos con que se evalúan.
+"""
+
+
+def make_wave_atlas():
+    """Genera esquemas educativos locales; no son señales de mercado."""
+    import math
+    from PIL import Image, ImageDraw
+    W,H=1000,620
+    canvas=Image.new("RGB",(W,H),(18,22,30)); draw=ImageDraw.Draw(canvas)
+    items=[
+        ("Redondeada",lambda t: .5-.38*math.cos(2*math.pi*t)),
+        ("Puntiaguda",lambda t: .5-.42*(2*abs(2*((t+.25)%1)-1)-1)),
+        ("Meseta / achatada",lambda t: .5-.38*math.tanh(5*math.sin(2*math.pi*t))),
+        ("Doble cresta",lambda t: .5-.32*(math.sin(2*math.pi*t)**2)-.08*math.sin(2*math.pi*t)),
+        ("Amplitud decreciente",lambda t: .5-(.42*(1-.65*t))*math.sin(6*math.pi*t)),
+        ("Amplitud creciente",lambda t: .5-(.12+.32*t)*math.sin(6*math.pi*t)),
+    ]
+    for i,(name,fn) in enumerate(items):
+        col=i%2; row=i//2
+        x=24+col*492; y=20+row*198
+        draw.rounded_rectangle((x,y,x+460,y+170),radius=12,outline=(75,88,105),width=2,fill=(27,33,44))
+        draw.text((x+14,y+10),name,fill=(235,240,248))
+        gx0,gy0=x+15,y+42; gw,gh=430,108
+        draw.line((gx0,gy0+gh/2,gx0+gw,gy0+gh/2),fill=(75,85,100),width=1)
+        pts=[]
+        for j in range(gw):
+            t=j/(gw-1)*2.5
+            val=max(0,min(1,fn(t)))
+            pts.append((gx0+j,gy0+(1-val)*gh))
+        draw.line(pts,fill=(55,165,245),width=3)
+    return canvas
+
+
 # -------------------------------------------------------------------
 # ESTADO DE CONEXIÓN
 # -------------------------------------------------------------------
@@ -593,6 +815,19 @@ def analysis_section(section):
 **Límite:** la biblioteca es una referencia técnica amplia, no una conexión a “todo Internet”. La app no lee automáticamente la imagen ni consulta noticias, precios, calendario o condiciones de XTB. Las decisiones requieren verificación y pueden resultar incorrectas.
             """)
 
+    if section == "4H":
+        with st.expander("🌊 Biblioteca visual y teoría completa de ondas", expanded=False):
+            st.markdown(wave_theory_text())
+            st.markdown("**Esquemas didácticos de formas de onda**")
+            st.image(make_wave_atlas(), caption="Ejemplos geométricos de ondas: material didáctico, no patrones predictivos por sí solos.", use_container_width=True)
+            st.code(r"""Redondeada:       __/‾‾\__       giro progresivo
+Puntiaguda:       /\              giro rápido
+Achatada:       __/‾‾‾‾\__         meseta
+Doble cresta:     /\__/\__        dos máximos
+Doble valle:      \/‾‾\/‾‾         dos mínimos
+Amplitud decreciente:  /\  /\  /\   compresión
+Amplitud creciente:    /\   /\    /\  expansión""")
+
     with st.form(f"form_{section}", clear_on_submit=False):
         col1, col2 = st.columns(2)
         with col1:
@@ -609,11 +844,11 @@ def analysis_section(section):
                 key=f"time_{section}",
             )
             image_file = st.file_uploader(
-                "Subir captura del gráfico",
+                "Subir SOLO captura del estocástico" if section == "4H" else "Subir captura del gráfico",
                 type=["png", "jpg", "jpeg", "webp"],
                 key=f"image_{section}",
             )
-            st.caption("No hace falta introducir precios para analizar el estocástico. La lectura se centra en las ondas azul (%K) y naranja (%D).")
+            st.caption("4H: puedes subir únicamente el panel del estocástico, con sus dos líneas completas y escala 0–100. Usa el gráfico configurado en 4H y el estocástico 10,3,3. La app estudia la próxima vela de cuatro horas.")
 
         st.markdown("**Registro del análisis**")
         if section == "1D":
@@ -698,22 +933,15 @@ def analysis_section(section):
             )
             decision = "Pendiente de lectura"
         else:
-            st.caption(
-                "Esta versión guarda la captura y la decisión. No emite una entrada automática: "
-                "la lectura de Bollinger, estocástico, velas y escala todavía no está validada."
-            )
-            decision = st.selectbox(
-                "Decisión del análisis",
-                ["Pendiente de lectura", "Largo", "Corto", "Esperar confirmación", "No operar"],
-                key=f"decision_{section}",
-            )
+            st.info("La decisión 4H se calculará automáticamente a partir de la imagen del estocástico. No tendrás que elegir Largo/Corto manualmente.")
+            decision = "Pendiente de análisis automático"
         entry_level = st.text_input(
-            "Nivel de entrada (si se conoce)",
+            "Nivel de entrada (opcional; no se calcula desde el estocástico)",
             key=f"entry_{section}",
             placeholder="Dejar vacío si no hay nivel fiable",
         )
         stop_level = st.text_input(
-            "Nivel de stop (si se conoce)",
+            "Nivel de stop (opcional; no se calcula desde el estocástico)",
             key=f"stop_{section}",
             placeholder="Dejar vacío si no hay stop fiable",
         )
@@ -794,7 +1022,12 @@ def analysis_section(section):
             try:
                 img = load_image(image_bytes)
                 check_message = check_image(img)
-                vision_report, marked_image = visual_diagnostics(img)
+                if section == "4H":
+                    vision_report, marked_image, auto_decision, auto_confidence = stochastic_only_analysis(img)
+                    decision = auto_decision
+                else:
+                    vision_report, marked_image = visual_diagnostics(img)
+                    auto_confidence = "No aplicable"
                 reasoning = (reasoning.strip() + "\n\n" + vision_report).strip()
                 digest = image_digest(image_bytes)
                 existing = fetch_rows(section=section, instrument=instrument, limit=5000)
@@ -826,7 +1059,7 @@ def analysis_section(section):
                         "target_points": target,
                         "stop_level": stop_level.strip() or None,
                         "reasoning": reasoning.strip() or None,
-                        "analysis_status": check_message,
+                        "analysis_status": (check_message + (f" · Confianza: {auto_confidence}" if section == "4H" else "")),
                         "rule_version": RULE_VERSION,
                     }
                     try:
@@ -839,7 +1072,10 @@ def analysis_section(section):
                             pass
                         raise
                     st.success("Análisis y captura guardados en Supabase.")
-                    st.markdown("**Vista de niveles detectados (orientativa)**")
+                    if section == "4H":
+                        st.subheader(f"Predicción para la próxima vela 4H: {decision}")
+                        st.caption(f"Confianza cualitativa: {auto_confidence}. No es un porcentaje de acierto validado.")
+                    st.markdown("**Comprobación visual de las líneas detectadas**")
                     st.image(marked_image, use_container_width=True)
                     st.text(vision_report)
                     st.caption(check_message)
