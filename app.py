@@ -43,7 +43,7 @@ except Exception as exc:
     CONNECTION_ERROR = str(exc)
 
 BUCKET = "trading-captures"
-RULE_VERSION = "supabase-training-0.9-two-anchor-candle-calibration"
+RULE_VERSION = "supabase-training-1.0-stochastic-wave-analysis"
 
 # -------------------------------------------------------------------
 # UTILIDADES
@@ -159,191 +159,170 @@ def section_label(section):
 
 
 def visual_diagnostics(image, current_price=None, last_candle_low=None):
-    """Detecta zonas horizontales aproximadas en velas coloreadas.
+    """Analiza las ondas visibles del estocástico en una captura.
 
-    La detección es heurística: solo muestra niveles cuando hay suficientes
-    toques/pivotes y nunca inventa precios si no se facilita calibración.
+    Es una lectura heurística de píxeles: estima posición, pendiente,
+    cruces y oscilaciones de las líneas azul (%K) y naranja (%D).
+    No convierte la imagen en datos OHLC ni predice el mercado con certeza.
     """
     import numpy as np
     from PIL import ImageDraw
 
-    arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    img = image.convert("RGB")
+    arr = np.asarray(img, dtype=np.uint8)
     h, w, _ = arr.shape
+    annotated = img.copy()
+    draw = ImageDraw.Draw(annotated)
     if h < 300 or w < 300:
-        return ("LECTURA NO CONCLUYENTE: resolución insuficiente para detectar niveles.", image.copy())
+        return "LECTURA NO CONCLUYENTE: la captura tiene poca resolución.", annotated
 
     r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
-    blue = (b > 105) & (b > r * 1.22) & (b > g * 1.08)
-    orange = (r > 145) & (g > 65) & (r > b * 1.35) & (g > b * 1.12)
-    green = (g > 95) & (g > r * 1.25) & (g > b * 1.05)
-    red = (r > 125) & (r > g * 1.35) & (r > b * 1.2)
+    # El panel del estocástico suele estar en la parte inferior del gráfico.
+    y0, y1 = int(h * 0.68), int(h * 0.94)
+    x0, x1 = int(w * 0.035), int(w * 0.86)  # excluir eje de precios derecho
+    crop_r, crop_g, crop_b = r[y0:y1, x0:x1], g[y0:y1, x0:x1], b[y0:y1, x0:x1]
+    blue = (crop_b > 105) & (crop_b > crop_r * 1.22) & (crop_b > crop_g * 1.08)
+    orange = (crop_r > 145) & (crop_g > 65) & (crop_r > crop_b * 1.35) & (crop_g > crop_b * 1.12)
 
-    y0, y1 = int(h * 0.035), int(h * 0.665)
-    x0, x1 = int(w * 0.04), int(w * 0.89)
-    candle = (green | red)[y0:y1, x0:x1]
-    ch, cw = candle.shape
-    lines = ["DIAGNÓSTICO VISUAL Y ZONAS DE PRECIO (experimental):"]
-
-    # Lectura visual del estocástico, conservada como orientación no calibrada.
-    lower_blue, lower_orange = blue[int(h * 0.68):, :], orange[int(h * 0.68):, :]
-    if int(lower_blue.sum()) > max(18, int(w*h*0.00008)) and int(lower_orange.sum()) > max(18, int(w*h*0.00008)):
-        def last_trace_height(mask):
-            ys, xs = np.where(mask)
-            if not len(xs): return None
-            near = ys[xs >= xs.max() - max(3, int(w*0.015))]
-            return float(np.median(near)) if len(near) else None
-        by, oy = last_trace_height(lower_blue), last_trace_height(lower_orange)
-        if by is not None and oy is not None:
-            lower_h = max(1, h - int(h * 0.68))
-            bpos = 100 * (lower_h - by) / lower_h
-            opos = 100 * (lower_h - oy) / lower_h
-            lines.append(f"Estocástico: posición visual aproximada de los trazos azul {bpos:.0f}/100 y naranja {opos:.0f}/100; no es una lectura numérica calibrada.")
-    else:
-        lines.append("Estocástico: no se aíslan con seguridad los dos trazos.")
-
-    # Extremos por columna de velas; se agrupan por proximidad vertical para
-    # localizar zonas con varios máximos/mínimos coincidentes.
-    tops, bottoms = [], []
-    for x in range(cw):
-        ys = np.flatnonzero(candle[:, x])
-        if len(ys) >= 2:
-            tops.append((x + x0, int(ys.min()) + y0))
-            bottoms.append((x + x0, int(ys.max()) + y0))
-
-    def cluster(points, min_separation=7):
-        if not points: return []
-        bins = {}
-        for x, y in points:
-            key = int(round(y / min_separation))
-            bins.setdefault(key, []).append((x, y))
-        out = []
-        for vals in bins.values():
-            if len(vals) >= 3:
-                out.append({"y": int(round(float(np.median([v[1] for v in vals])))),
-                            "touches": len(vals), "xs": [v[0] for v in vals]})
-        return out
-
-    resistance_zones = cluster(tops)
-    support_zones = cluster(bottoms)
-
-    # Estimación de la altura del último precio usando la última columna con vela.
-    active_cols = []
-    for x in range(cw):
-        col_ys = np.flatnonzero(candle[:, x])
-        # Ignora los puntos aislados de la línea horizontal de precio actual.
-        if len(col_ys) >= 2 and int(col_ys.max() - col_ys.min()) >= 5:
-            active_cols.append(x)
-    current_y = None
-    if active_cols:
-        right = max(active_cols)
-        candidates = [x for x in active_cols if x >= right - max(5, int(cw * 0.035))]
-        vals = []
-        for x in candidates:
-            ys = np.flatnonzero(candle[:, x])
-            vals.extend((ys.min() + y0, ys.max() + y0))
-        if vals: current_y = int(np.median(vals))
-
-    # Niveles más próximos en pantalla al precio estimado.
-    supports = sorted([z for z in support_zones if current_y is not None and z["y"] > current_y], key=lambda z: z["y"])[:5]
-    resistances = sorted([z for z in resistance_zones if current_y is not None and z["y"] < current_y], key=lambda z: z["y"], reverse=True)[:5]
-
-    # Calibración con dos anclas que el usuario puede leer en su gráfico:
-    # (1) precio actual de la etiqueta/línea horizontal y (2) mínimo de la
-    # última vela visible, situada a la derecha del panel.
-    green_crop = green[y0:y1, x0:x1]
-    row_counts = green_crop.sum(axis=1)
-    row_xs = [np.flatnonzero(green_crop[i]) for i in range(ch)]
-    line_candidates = []
-    for i, count in enumerate(row_counts):
-        xs_line = row_xs[i]
-        if count >= max(10, int(cw * 0.07)) and len(xs_line) and (xs_line.max() - xs_line.min()) >= int(cw * 0.55):
-            line_candidates.append((int(count), int(i + y0)))
-    detected_current_y = None
-    if line_candidates:
-        # La línea de precio actual suele ser la línea verde más extendida.
-        detected_current_y = max(line_candidates, key=lambda z: z[0])[1]
-
-    detected_low_y = None
-    if active_cols:
-        right = max(active_cols)
-        # Tomar las columnas de la última vela, no las de la escala de precios.
-        last_cols = [x for x in active_cols if right - max(3, int(cw * 0.018)) <= x <= right]
-        lows = []
-        for x in last_cols:
-            ys = np.flatnonzero(candle[:, x])
-            if len(ys):
-                lows.append(int(ys.max() + y0))
-        if lows:
-            detected_low_y = int(np.median(lows))
-
-    anchor_current_y = detected_current_y if detected_current_y is not None else current_y
-    calibrated = (
-        current_price is not None and last_candle_low is not None
-        and float(current_price) > float(last_candle_low)
-        and anchor_current_y is not None and detected_low_y is not None
-        and detected_low_y > anchor_current_y
-    )
-
-    def price_at(y):
-        if not calibrated:
+    def trace(mask):
+        # Una coordenada por columna; ignora columnas con demasiados píxeles
+        # para reducir la influencia de rejillas y textos.
+        values = np.full(mask.shape[1], np.nan, dtype=float)
+        for xx in range(mask.shape[1]):
+            yy = np.flatnonzero(mask[:, xx])
+            if 0 < len(yy) <= 7:
+                values[xx] = float(np.median(yy))
+        good = np.flatnonzero(np.isfinite(values))
+        if len(good) < max(25, int(mask.shape[1] * 0.12)):
             return None
-        return float(current_price) + (int(y) - anchor_current_y) * (
-            float(last_candle_low) - float(current_price)
-        ) / (detected_low_y - anchor_current_y)
+        # Interpolar huecos pequeños, no inventar tramos largos.
+        for a, z in zip(good[:-1], good[1:]):
+            if z - a <= 13:
+                values[a:z+1] = np.interp(np.arange(a, z+1), [a, z], [values[a], values[z]])
+        # Suavizado corto para quitar ruido de píxel.
+        valid = np.flatnonzero(np.isfinite(values))
+        smooth = values.copy()
+        for xx in valid:
+            lo, hi = max(0, xx-2), min(len(values), xx+3)
+            window = values[lo:hi]
+            window = window[np.isfinite(window)]
+            if len(window): smooth[xx] = float(np.median(window))
+        return smooth
 
-    annotated = image.convert("RGB").copy()
-    draw = ImageDraw.Draw(annotated)
-    draw.rectangle((x0, y0, x1, y1), outline=(130, 130, 130), width=1)
+    k_y, d_y = trace(blue), trace(orange)
+    lines = ["ANÁLISIS DE ONDAS DEL ESTOCÁSTICO (lectura visual experimental)"]
+    if k_y is None or d_y is None:
+        lines.append("No se distinguen con suficiente claridad las dos líneas azul y naranja del estocástico.")
+        lines.append("Comprueba que el panel del estocástico esté completo y que sus colores sean visibles.")
+        return "\n".join(lines), annotated
 
-    # Cuadrícula horizontal con precios interpolados entre las dos anclas.
-    grid_count = 8
-    for j in range(grid_count + 1):
-        gy = int(y0 + (y1 - y0) * j / grid_count)
-        draw.line((x0, gy, x1, gy), fill=(115, 115, 115), width=1)
-        if calibrated:
-            gp = price_at(gy)
-            draw.text((x0 + 3, min(y1 - 12, max(y0, gy + 2))),
-                      f"{gp:,.2f}", fill=(255, 230, 80),
-                      stroke_width=1, stroke_fill=(0, 0, 0))
+    panel_h = max(1, y1-y0)
+    # El panel completo se aproxima a 0-100; arriba = 100 y abajo = 0.
+    k = 100.0 * (panel_h - k_y) / panel_h
+    d = 100.0 * (panel_h - d_y) / panel_h
+    xs = np.arange(len(k))
+    valid = np.isfinite(k) & np.isfinite(d)
+    ids = np.flatnonzero(valid)
+    if len(ids) < 20:
+        lines.append("Lectura incompleta: faltan puntos suficientes para estudiar las ondas.")
+        return "\n".join(lines), annotated
 
-    if detected_low_y is not None:
-        draw.line((x0, detected_low_y, x1, detected_low_y), fill=(70, 220, 255), width=2)
-        draw.text((x0 + 5, min(y1 - 14, detected_low_y + 3)), "ANCLA: mínimo última vela", fill=(70, 220, 255), stroke_width=1, stroke_fill=(0, 0, 0))
-    if anchor_current_y is not None:
-        draw.line((x0, anchor_current_y, x1, anchor_current_y), fill=(255, 220, 0), width=3)
-        cp = price_at(anchor_current_y)
-        lines.append(f"Precio actual estimado: {cp:,.2f}" if cp is not None
-                     else "Precio actual: marca amarilla (falta calibrar la escala).")
+    last = int(ids[-1])
+    k_now, d_now = float(k[last]), float(d[last])
+    look = min(18, max(6, len(ids)//8))
+    recent_ids = ids[ids >= max(ids[0], last-look+1)]
+    k_prev = float(k[recent_ids[0]])
+    d_prev = float(d[recent_ids[0]])
+    k_delta, d_delta = k_now-k_prev, d_now-d_prev
 
-    if supports:
-        lines.append("SOPORTES (del más cercano hacia abajo):")
-        for i, z in enumerate(supports, 1):
-            draw.line((x0, z["y"], x1, z["y"]), fill=(30, 210, 120), width=3)
-            price = price_at(z["y"])
-            label = f"S{i} {price:,.2f}" if price is not None else f"S{i}"
-            draw.text((x0 + 5, max(y0, z["y"] - 15)), label,
-                      fill=(40, 255, 140), stroke_width=1, stroke_fill=(0, 0, 0))
-            lines.append(f"S{i}  {price:,.2f}" if price is not None else f"S{i}  pendiente de calibrar")
+    def pivots(series, min_prom=7.0):
+        found_hi, found_lo = [], []
+        vals = np.flatnonzero(np.isfinite(series))
+        if len(vals) < 15: return found_hi, found_lo
+        # Pivotes locales en ventanas cortas; se fusionan máximos/mínimos cercanos.
+        for idx in vals[5:-5]:
+            window = series[idx-5:idx+6]
+            if not np.all(np.isfinite(window)): continue
+            val = float(series[idx])
+            if val >= float(np.max(window)) and val-float(np.min(window)) >= min_prom:
+                if not found_hi or idx-found_hi[-1][0] > 7:
+                    found_hi.append((int(idx), val))
+                elif val > found_hi[-1][1]: found_hi[-1] = (int(idx), val)
+            if val <= float(np.min(window)) and float(np.max(window))-val >= min_prom:
+                if not found_lo or idx-found_lo[-1][0] > 7:
+                    found_lo.append((int(idx), val))
+                elif val < found_lo[-1][1]: found_lo[-1] = (int(idx), val)
+        return found_hi, found_lo
+
+    highs, lows = pivots(k)
+    recent_pivots = [(i, v, "cresta") for i,v in highs if i >= last-int(len(ids)*0.55)]
+    recent_pivots += [(i, v, "valle") for i,v in lows if i >= last-int(len(ids)*0.55)]
+    recent_pivots.sort(key=lambda z:z[0])
+
+    # Cuadrícula del oscilador y trazos coloreados para que el usuario
+    # pueda comprobar qué líneas ha interpretado el detector.
+    for level in (20, 50, 80):
+        yy = int(y0 + panel_h * (1-level/100))
+        draw.line((x0, yy, x1, yy), fill=(100, 100, 100), width=1)
+        draw.text((x0+4, max(y0, yy-13)), str(level), fill=(210,210,210), stroke_width=1, stroke_fill=(0,0,0))
+
+    def draw_trace(series, color):
+        pts=[]
+        for xx in ids:
+            if xx > last: break
+            pts.append((int(x0+xx), int(y0+series[xx]*0 + panel_h*(1-series[xx]/100))))
+        if len(pts) > 1: draw.line(pts, fill=color, width=2)
+    draw_trace(k, (40,155,255))
+    draw_trace(d, (255,145,35))
+    last_x = int(x0+last)
+    last_ky = int(y0+panel_h*(1-k_now/100))
+    last_dy = int(y0+panel_h*(1-d_now/100))
+    draw.ellipse((last_x-4,last_ky-4,last_x+4,last_ky+4), fill=(40,155,255))
+    draw.ellipse((last_x-4,last_dy-4,last_x+4,last_dy+4), fill=(255,145,35))
+
+    lines.append(f"Azul (%K): {k_now:.0f}/100 · {'subiendo' if k_delta > 3 else 'bajando' if k_delta < -3 else 'casi plana'} en el tramo reciente.")
+    lines.append(f"Naranja (%D): {d_now:.0f}/100 · {'subiendo' if d_delta > 3 else 'bajando' if d_delta < -3 else 'casi plana'} en el tramo reciente.")
+    if k_now >= 80:
+        lines.append("Zona alta (80-100): estocástico en sobrecompra; no significa por sí sola que el precio tenga que caer.")
+    elif k_now <= 20:
+        lines.append("Zona baja (0-20): estocástico en sobreventa; no significa por sí sola que el precio tenga que subir.")
     else:
-        lines.append("Soportes: no se distinguen niveles fiables en esta captura.")
+        lines.append("Zona intermedia (20-80): no está en los extremos clásicos del oscilador.")
 
-    if resistances:
-        lines.append("RESISTENCIAS (del más cercano hacia arriba):")
-        for i, z in enumerate(resistances, 1):
-            draw.line((x0, z["y"], x1, z["y"]), fill=(245, 75, 75), width=3)
-            price = price_at(z["y"])
-            label = f"R{i} {price:,.2f}" if price is not None else f"R{i}"
-            draw.text((x0 + 5, max(y0, z["y"] - 15)), label,
-                      fill=(255, 115, 115), stroke_width=1, stroke_fill=(0, 0, 0))
-            lines.append(f"R{i}  {price:,.2f}" if price is not None else f"R{i}  pendiente de calibrar")
+    if k_now > d_now and k_delta > 0:
+        lines.append("Impulso inmediato: azul por encima de naranja y ascendiendo; presión alcista de corto plazo.")
+    elif k_now < d_now and k_delta < 0:
+        lines.append("Impulso inmediato: azul por debajo de naranja y descendiendo; presión bajista de corto plazo.")
+    elif k_now > d_now:
+        lines.append("Cruce/posición: azul está por encima de naranja, pero pierde pendiente; el impulso alcista puede estar debilitándose.")
+    elif k_now < d_now:
+        lines.append("Cruce/posición: azul está por debajo de naranja, pero pierde pendiente bajista; vigilar posible giro, aún sin confirmación.")
     else:
-        lines.append("Resistencias: no se distinguen niveles fiables en esta captura.")
+        lines.append("Las líneas están prácticamente juntas; posible cruce, falta confirmación.")
 
-    if not calibrated:
-        lines.append("CALIBRACIÓN PENDIENTE: introduce el precio actual de la línea horizontal y el mínimo de la última vela visible. La app debe localizar ambas alturas en la imagen; comprueba que las marcas amarilla y de mínimo coincidan con el gráfico.")
+    if len(recent_pivots) >= 2:
+        last_two = recent_pivots[-2:]
+        wave_text = " → ".join(f"{kind} {val:.0f}" for _,val,kind in last_two)
+        lines.append(f"Última onda reconocida: {wave_text}.")
+        if len(recent_pivots) >= 4:
+            vals = [v for _,v,_ in recent_pivots[-4:]]
+            amp = max(vals)-min(vals)
+            lines.append(f"Amplitud visual de las dos últimas oscilaciones: aproximadamente {amp:.0f} puntos del oscilador (escala 0-100).")
     else:
-        lines.append(f"Calibración por dos anclas: precio actual {float(current_price):,.2f} y mínimo de la última vela {float(last_candle_low):,.2f}. La escala se interpola entre ambas alturas detectadas.")
-    lines.append("La detección por píxeles puede confundir indicadores, rejillas o colores de interfaz. Si no coincide visualmente con los giros del precio, descarta el nivel. No constituye una señal ni garantiza que el nivel vaya a respetarse.")
+        lines.append("Todavía no hay suficientes crestas y valles claros para medir el patrón de onda.")
+
+    # Señal de cruce reciente (%K cruza %D), calculada solo sobre píxeles disponibles.
+    prev = max(ids[0], last-3)
+    cross_up = k[prev] <= d[prev] and k_now > d_now
+    cross_down = k[prev] >= d[prev] and k_now < d_now
+    if cross_up:
+        lines.append("Cruce alcista reciente: %K ha pasado por encima de %D. Es una alerta, no una entrada automática.")
+    elif cross_down:
+        lines.append("Cruce bajista reciente: %K ha pasado por debajo de %D. Es una alerta, no una entrada automática.")
+    else:
+        lines.append("No se confirma un cruce nuevo en el extremo derecho de la captura.")
+
+    lines.append("LECTURA: usar las ondas para estimar impulso, agotamiento y posibles giros; confirmar siempre con las velas y la tendencia del precio. No es una predicción segura ni una señal automática.")
     return "\n".join(lines), annotated
 
 # -------------------------------------------------------------------
@@ -352,7 +331,7 @@ def visual_diagnostics(image, current_price=None, last_candle_low=None):
 with st.sidebar:
     st.header("Configuración")
     st.info("Objetivos iniciales: DAX +20 puntos · NASDAQ 100 +40 puntos.")
-    st.caption("Análisis visual experimental: calibra precios con dos anclas: precio actual y mínimo de la última vela visible. Requiere revisión visual.")
+    st.caption("Análisis visual experimental centrado en las ondas del estocástico: crestas, valles, amplitud, pendiente y cruces.")
     st.caption(
         "Los objetivos no se modificarán automáticamente. Solo se podrán proponer "
         "cambios cuando haya suficientes resultados y se validen."
@@ -634,12 +613,7 @@ def analysis_section(section):
                 type=["png", "jpg", "jpeg", "webp"],
                 key=f"image_{section}",
             )
-            st.caption("CALIBRACIÓN: introduce el precio que marca la línea horizontal del precio actual (etiqueta derecha) y el mínimo de la última vela visible, la más a la derecha. No introduzcas el mínimo de todo el gráfico.")
-            cal_left, cal_right = st.columns(2)
-            with cal_left:
-                current_price_input = st.number_input("Precio actual (línea horizontal / etiqueta derecha)", value=0.0, format="%.2f", key=f"current_price_{section}")
-            with cal_right:
-                candle_low_input = st.number_input("Mínimo de la última vela visible (mecha inferior)", value=0.0, format="%.2f", key=f"last_candle_low_{section}")
+            st.caption("No hace falta introducir precios para analizar el estocástico. La lectura se centra en las ondas azul (%K) y naranja (%D).")
 
         st.markdown("**Registro del análisis**")
         if section == "1D":
@@ -820,9 +794,7 @@ def analysis_section(section):
             try:
                 img = load_image(image_bytes)
                 check_message = check_image(img)
-                current_cal = current_price_input if current_price_input > 0 else None
-                low_cal = candle_low_input if candle_low_input > 0 else None
-                vision_report, marked_image = visual_diagnostics(img, current_cal, low_cal)
+                vision_report, marked_image = visual_diagnostics(img)
                 reasoning = (reasoning.strip() + "\n\n" + vision_report).strip()
                 digest = image_digest(image_bytes)
                 existing = fetch_rows(section=section, instrument=instrument, limit=5000)
