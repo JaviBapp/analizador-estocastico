@@ -43,7 +43,7 @@ except Exception as exc:
     CONNECTION_ERROR = str(exc)
 
 BUCKET = "trading-captures"
-RULE_VERSION = "supabase-training-1.4-four-hour-prediction-validation"
+RULE_VERSION = "supabase-training-1.3-wave-library-private-output"
 
 # -------------------------------------------------------------------
 # UTILIDADES
@@ -121,8 +121,8 @@ def count_outcomes(rows):
         "Stop alcanzado": 0,
         "No entrado": 0,
         "Operación fallida": 0,
-        "Predicción cumplida": 0,
-        "Predicción no cumplida": 0,
+        "Predicción acertada": 0,
+        "Predicción fallida": 0,
         "Pendiente": 0,
     }
     for row in rows:
@@ -152,15 +152,8 @@ def display_analysis_card(row):
         st.caption(f"Motivo: {row['outcome_reason']}")
     if row.get("missed_points") is not None:
         st.caption(f"Distancia que faltó: {float(row['missed_points']):g} puntos")
-    if row.get("outcome") in ("Predicción cumplida", "Predicción no cumplida"):
-        import re
-        notes = row.get("outcome_notes") or ""
-        fav = re.search(r"MAX_FAVORABLE=([0-9]+(?:\.[0-9]+)?)", notes)
-        adv = re.search(r"MAX_ADVERSE=([0-9]+(?:\.[0-9]+)?)", notes)
-        if fav:
-            st.caption(f"Máximo a favor: {float(fav.group(1)):g} puntos")
-        if adv:
-            st.caption(f"Máximo en contra: {float(adv.group(1)):g} puntos")
+    if row.get("outcome_notes"):
+        st.caption(f"Evaluación: {row['outcome_notes']}")
 
 def get_target(instrument):
     return 20.0 if instrument == "DAX" else 40.0
@@ -1245,133 +1238,76 @@ with tab_training:
             else:
                 st.caption("No se ha podido descargar la captura del almacenamiento.")
 
-        st.markdown("### Validar la predicción")
-        if section_filter == "4H":
-            # La ventana de validación comienza al guardar el análisis y dura cuatro horas.
-            created_text = selected_row.get("created_at")
-            ready_at = None
-            try:
-                created_at = datetime.fromisoformat(str(created_text).replace("Z", "+00:00"))
-                if created_at.tzinfo is None:
-                    created_at = created_at.astimezone()
-                ready_at = created_at.timestamp() + 4 * 60 * 60
-            except Exception:
-                ready_at = None
+        st.markdown("### Evaluar la predicción después de las 4 horas")
+        st.write(
+            "Vuelve a esta captura cuando haya terminado el periodo que querías predecir. "
+            "Indica si acertó la dirección y cuánto llegó a avanzar a favor y en contra."
+        )
+        outcome_options = [
+            "Predicción acertada", "Predicción fallida", "No entrado",
+            "Objetivo alcanzado", "Stop alcanzado", "Operación fallida",
+        ]
+        current_outcome = selected_row.get("outcome")
+        default_index = outcome_options.index(current_outcome) if current_outcome in outcome_options else 0
 
-            now_ts = datetime.now().astimezone().timestamp()
-            if ready_at is not None and now_ts < ready_at:
-                remaining_minutes = max(1, int((ready_at - now_ts + 59) // 60))
-                st.info(
-                    f"Aún no han pasado las 4 horas de esta predicción. "
-                    f"Vuelve cuando termine ese periodo (faltan aproximadamente {remaining_minutes} minutos)."
-                )
-            else:
-                if ready_at is None:
-                    st.warning("No se ha podido verificar la hora de esta predicción. Puedes validarla manualmente.")
-                st.write("Comprueba el movimiento durante las cuatro horas posteriores a la señal.")
-                existing_notes = selected_row.get("outcome_notes") or ""
-                old_fav = 0.0
-                old_adv = 0.0
-                try:
-                    import re
-                    m = re.search(r"MAX_FAVORABLE=([0-9]+(?:\.[0-9]+)?)", existing_notes)
-                    if m: old_fav = float(m.group(1))
-                    m = re.search(r"MAX_ADVERSE=([0-9]+(?:\.[0-9]+)?)", existing_notes)
-                    if m: old_adv = float(m.group(1))
-                except Exception:
-                    pass
-                current_outcome = selected_row.get("outcome")
-                default_prediction_index = (
-                    1 if current_outcome == "Predicción cumplida"
-                    else 2 if current_outcome == "Predicción no cumplida"
-                    else 0
-                )
-                with st.form("prediction_validation_form"):
-                    prediction_met = st.radio(
-                        "¿Se cumplió lo que predijo el programa?",
-                        ["Selecciona", "Sí", "No"],
-                        index=default_prediction_index,
-                        horizontal=True,
-                    )
-                    max_favorable = st.number_input(
-                        "Máximo de puntos a favor que alcanzó",
-                        min_value=0.0, max_value=100000.0,
-                        value=old_fav, step=1.0,
-                    )
-                    max_adverse = st.number_input(
-                        "Máximo de puntos en contra (opcional)",
-                        min_value=0.0, max_value=100000.0,
-                        value=old_adv, step=1.0,
-                    )
-                    validation_notes = st.text_input(
-                        "Observación opcional",
-                        value="",
-                        placeholder="Ej.: subió primero 18 puntos y después retrocedió",
-                    )
-                    save_result = st.form_submit_button(
-                        "Guardar validación", type="primary", use_container_width=True
-                    )
-                if save_result:
-                    try:
-                        if prediction_met not in ("Sí", "No"):
-                            st.error("Selecciona Sí o No antes de guardar la validación.")
-                            st.stop()
-                        status = "Predicción cumplida" if prediction_met == "Sí" else "Predicción no cumplida"
-                        # Se reutilizan columnas ya existentes: no hace falta modificar tablas ni claves de Supabase.
-                        stored_notes = (
-                            f"MAX_FAVORABLE={max_favorable:g}; "
-                            f"MAX_ADVERSE={max_adverse:g}; "
-                            f"Observación: {validation_notes.strip()}"
-                        )
-                        save_outcome(
-                            selected_id, status, prediction_met, None, stored_notes
-                        )
-                        st.success("Validación guardada en el histórico de Supabase.")
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"No se pudo guardar la validación: {exc}")
-            st.caption(
-                "La validación queda asociada a la predicción original. Puedes volver a seleccionarla "
-                "para corregir los datos si te has equivocado."
+        # Recupera valores previamente guardados en el campo de texto existente,
+        # sin exigir nuevas columnas ni cambios en la tabla de Supabase.
+        previous_eval = selected_row.get("outcome_notes") or ""
+        def previous_number(label):
+            import re
+            match = re.search(rf"{label}:\s*(-?\d+(?:[.,]\d+)?)", previous_eval)
+            return float(match.group(1).replace(",", ".")) if match else 0.0
+
+        with st.form("outcome_form"):
+            outcome = st.radio(
+                "¿La predicción de dirección se cumplió?",
+                outcome_options,
+                index=default_index,
+                horizontal=False,
             )
-        else:
-            # Se conserva el flujo anterior de resultados para el apartado diario.
-            outcome_options = [
-                "Objetivo alcanzado", "Stop alcanzado", "No entrado", "Operación fallida"
-            ]
-            current_outcome = selected_row.get("outcome")
-            default_index = outcome_options.index(current_outcome) if current_outcome in outcome_options else 0
-            with st.form("outcome_form"):
-                outcome = st.radio("¿Qué ocurrió?", outcome_options, index=default_index, horizontal=False)
-                reason = ""
-                if outcome == "Operación fallida":
-                    reason = st.selectbox(
-                        "Motivo de la operación fallida",
-                        ["Se quedó a 1 punto del objetivo", "Se quedó a 2 puntos del objetivo",
-                         "Se quedó a 3-5 puntos del objetivo", "Falsa ruptura", "Cambio de tendencia",
-                         "Señal incorrecta", "Stop demasiado ajustado",
-                         "Movimiento inesperado / noticia", "Otro motivo"],
-                    )
-                missed_points = st.number_input(
-                    "¿Cuántos puntos faltaron para el objetivo? (si corresponde)",
-                    min_value=0.0, max_value=1000.0,
-                    value=float(selected_row.get("missed_points") or 0.0), step=0.5,
+            favorable_points = st.number_input(
+                "Máximo de puntos que avanzó a favor",
+                min_value=0.0, max_value=10000.0,
+                value=previous_number("A favor"), step=1.0,
+            )
+            adverse_points = st.number_input(
+                "Máximo de puntos que se movió en contra",
+                min_value=0.0, max_value=10000.0,
+                value=previous_number("En contra"), step=1.0,
+            )
+            notes = st.text_input(
+                "Comentario opcional",
+                value="",
+                placeholder="Ej.: primero subió 15 puntos y después giró",
+            )
+            save_result = st.form_submit_button(
+                "Guardar evaluación en el histórico", type="primary", use_container_width=True
+            )
+
+        if save_result:
+            try:
+                evaluation_text = (
+                    f"A favor: {favorable_points:g} puntos | "
+                    f"En contra: {adverse_points:g} puntos"
                 )
-                notes = st.text_input(
-                    "Nota opcional", value=selected_row.get("outcome_notes") or "",
-                    placeholder="Ej.: llegó a +19 y giró",
+                if notes.strip():
+                    evaluation_text += f" | Nota: {notes.strip()}"
+                save_outcome(
+                    selected_id,
+                    outcome,
+                    "",
+                    None,
+                    evaluation_text,
                 )
-                save_result = st.form_submit_button(
-                    "Guardar resultado", type="primary", use_container_width=True
-                )
-            if save_result:
-                try:
-                    save_outcome(selected_id, outcome, reason,
-                                 missed_points if missed_points > 0 else None, notes.strip())
-                    st.success("Resultado guardado en Supabase y asociado a su análisis.")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"No se pudo guardar el resultado: {exc}")
+                st.success("Evaluación guardada en Supabase y asociada a esta captura.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"No se pudo guardar la evaluación: {exc}")
+
+        st.caption(
+            "Puedes corregir el resultado más adelante seleccionando de nuevo la misma captura "
+            "y guardando el resultado actualizado."
+        )
 
 # -------------------------------------------------------------------
 # ESTADÍSTICAS Y EXPORTACIÓN
@@ -1400,28 +1336,26 @@ with tab_stats:
     c3.metric("Pendientes", counts["Pendiente"])
 
     st.markdown("#### Resultados")
-    if stat_section == "4H":
-        cols = st.columns(3)
-        cols[0].metric("Predicción cumplida", counts["Predicción cumplida"])
-        cols[1].metric("Predicción no cumplida", counts["Predicción no cumplida"])
-        cols[2].metric("Pendiente", counts["Pendiente"])
-        decided = counts["Predicción cumplida"] + counts["Predicción no cumplida"]
-        wins = counts["Predicción cumplida"]
-        success_label = "Porcentaje de predicciones 4H cumplidas"
-    else:
-        cols = st.columns(5)
-        for col, key in zip(
-            cols,
-            ["Objetivo alcanzado", "Stop alcanzado", "No entrado", "Operación fallida", "Pendiente"],
-        ):
-            col.metric(key, counts[key])
-        decided = counts["Objetivo alcanzado"] + counts["Stop alcanzado"] + counts["Operación fallida"]
-        wins = counts["Objetivo alcanzado"]
-        success_label = "Porcentaje de objetivos alcanzados sobre operaciones con resultado"
+    cols = st.columns(5)
+    for col, key in zip(
+        cols,
+        ["Predicción acertada", "Predicción fallida", "No entrado", "Operación fallida", "Pendiente"],
+    ):
+        col.metric(key, counts[key])
 
+    decided = (
+        counts["Predicción acertada"]
+        + counts["Predicción fallida"]
+        + counts["Objetivo alcanzado"]
+        + counts["Stop alcanzado"]
+        + counts["Operación fallida"]
+    )
     if decided > 0:
-        win_rate = wins / decided * 100
-        st.metric(success_label, f"{win_rate:.1f}%")
+        win_rate = (counts["Predicción acertada"] + counts["Objetivo alcanzado"]) / decided * 100
+        st.metric(
+            "Porcentaje de objetivos alcanzados sobre operaciones con resultado",
+            f"{win_rate:.1f}%",
+        )
         st.caption(
             "Estadística descriptiva, no una probabilidad futura ni una rentabilidad. "
             "Todavía no incluye spread, comisiones, financiación, tamaño de posición "
@@ -1449,15 +1383,15 @@ with tab_stats:
         grouped = {}
         for row in rows:
             outcome = row.get("outcome")
-            if outcome not in ("Objetivo alcanzado", "Stop alcanzado", "Operación fallida"):
+            if outcome not in ("Objetivo alcanzado", "Stop alcanzado", "Operación fallida", "Predicción acertada", "Predicción fallida"):
                 continue
             instrument = row.get("instrument") or "Sin índice"
             market_time = (row.get("market_time") or "Sin hora")[:5]
             key = (instrument, market_time)
             grouped.setdefault(key, {"objetivos": 0, "stops": 0, "fallidas": 0})
-            if outcome == "Objetivo alcanzado":
+            if outcome in ("Objetivo alcanzado", "Predicción acertada"):
                 grouped[key]["objetivos"] += 1
-            elif outcome == "Stop alcanzado":
+            elif outcome in ("Stop alcanzado", "Predicción fallida"):
                 grouped[key]["stops"] += 1
             else:
                 grouped[key]["fallidas"] += 1
