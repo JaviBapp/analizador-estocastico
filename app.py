@@ -1,6 +1,7 @@
 import streamlit as st
 import uuid
 import hashlib
+import json
 from datetime import datetime, date
 from io import BytesIO
 
@@ -43,7 +44,7 @@ except Exception as exc:
     CONNECTION_ERROR = str(exc)
 
 BUCKET = "trading-captures"
-RULE_VERSION = "supabase-training-1.3-wave-library-private-output"
+RULE_VERSION = "supabase-training-1.5-inline-history-evaluation"
 
 # -------------------------------------------------------------------
 # UTILIDADES
@@ -102,13 +103,34 @@ def fetch_rows(section=None, instrument=None, limit=5000):
 def insert_analysis(record):
     supabase.table("analyses").insert(record).execute()
 
-def save_outcome(analysis_id, outcome, reason, missed_points, notes):
-    supabase.table("analyses").update({
+EVAL_MARKER = "\n\n[[TRAINING_EVALUATION]]"
+
+def read_evaluation(row):
+    """Lee la evaluación desde reasoning, una columna que ya existe en la tabla."""
+    raw = row.get("reasoning") or ""
+    if EVAL_MARKER not in raw:
+        return {}
+    try:
+        return json.loads(raw.split(EVAL_MARKER, 1)[1].strip())
+    except Exception:
+        return {}
+
+def save_outcome(analysis_id, outcome, favorable_points, adverse_points, notes):
+    rows = supabase.table("analyses").select("reasoning").eq("id", analysis_id).limit(1).execute().data or []
+    if not rows:
+        raise RuntimeError("No se encontró la captura seleccionada.")
+    reasoning = rows[0].get("reasoning") or ""
+    base = reasoning.split(EVAL_MARKER, 1)[0].rstrip()
+    evaluation = {
         "outcome": outcome,
-        "outcome_reason": reason or None,
-        "missed_points": missed_points,
-        "outcome_notes": notes or None,
-        "outcome_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "favorable_points": float(favorable_points),
+        "adverse_points": float(adverse_points),
+        "notes": notes.strip(),
+        "saved_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    # Solo se actualiza 'reasoning', que ya forma parte del esquema original.
+    supabase.table("analyses").update({
+        "reasoning": base + EVAL_MARKER + json.dumps(evaluation, ensure_ascii=False)
     }).eq("id", analysis_id).execute()
 
 def delete_analysis(analysis_id):
@@ -126,13 +148,21 @@ def count_outcomes(rows):
         "Pendiente": 0,
     }
     for row in rows:
-        key = row.get("outcome") or "Pendiente"
+        evaluation = read_evaluation(row)
+        key = evaluation.get("outcome") or row.get("outcome") or "Pendiente"
         if key in counts:
             counts[key] += 1
+        elif key == "Sí, acertó":
+            counts["Predicción acertada"] += 1
+        elif key == "No, falló":
+            counts["Predicción fallida"] += 1
+        elif key == "No entré":
+            counts["No entrado"] += 1
     return counts
 
 def display_analysis_card(row):
-    outcome = row.get("outcome") or "Pendiente de resultado"
+    evaluation = read_evaluation(row)
+    outcome = evaluation.get("outcome") or row.get("outcome") or "Pendiente de resultado"
     st.markdown(
         f"**{row.get('market_date')} · {row.get('market_time')} · "
         f"{row.get('instrument')}**"
@@ -147,12 +177,21 @@ def display_analysis_card(row):
     if row.get("stop_level"):
         st.write(f"Stop: {row['stop_level']}")
     if row.get("reasoning") and row.get("section") != "4H":
-        st.write(row["reasoning"])
+        clean_reasoning = row["reasoning"].split(EVAL_MARKER, 1)[0].strip()
+        if clean_reasoning:
+            st.write(clean_reasoning)
     if row.get("outcome_reason"):
         st.caption(f"Motivo: {row['outcome_reason']}")
     if row.get("missed_points") is not None:
         st.caption(f"Distancia que faltó: {float(row['missed_points']):g} puntos")
-    if row.get("outcome_notes"):
+    if evaluation:
+        st.caption(
+            f"Puntos a favor: {evaluation.get('favorable_points', 0):g} · "
+            f"Puntos en contra: {evaluation.get('adverse_points', 0):g}"
+        )
+        if evaluation.get("notes"):
+            st.caption(f"Comentario: {evaluation['notes']}")
+    elif row.get("outcome_notes"):
         st.caption(f"Evaluación: {row['outcome_notes']}")
 
 def get_target(instrument):
@@ -1189,10 +1228,11 @@ with tab_1d:
 # ENTRENAMIENTO / HISTORIAL
 # -------------------------------------------------------------------
 with tab_training:
-    st.subheader("Entrenamiento e historial")
+    st.subheader("Histórico de subidas y evaluación")
     st.write(
-        "Selecciona una operación guardada y registra qué ocurrió después. "
-        "Los resultados de 4H y 1D se mantienen separados."
+        "Aquí tienes cada captura guardada. Abre el registro que quieras y, "
+        "debajo de su imagen, marca si la predicción acertó y anota los puntos. "
+        "Puedes volver a editar la evaluación cuando quieras."
     )
     section_filter = st.selectbox(
         "Apartado", ["4H", "1D"], format_func=section_label, key="training_section"
@@ -1207,107 +1247,73 @@ with tab_training:
         st.error(f"No se pudo cargar el historial: {exc}")
 
     if not rows:
-        st.info("No hay operaciones guardadas en este apartado.")
+        st.info("No hay capturas guardadas en este apartado.")
     else:
-        options = {}
+        st.caption(f"{len(rows)} registros encontrados. Pulsa cada registro para abrirlo y evaluarlo.")
         for row in rows:
-            label = (
+            evaluation = read_evaluation(row)
+            title = (
                 f"{row.get('market_date')} {row.get('market_time')} · "
                 f"{row.get('instrument')} · {row.get('decision')} · "
-                f"{row.get('outcome') or 'Pendiente'}"
+                f"{evaluation.get('outcome', 'Pendiente de evaluar')}"
             )
-            options[label] = row["id"]
-        selected_label = st.selectbox(
-            "Selecciona la captura que quieres completar", list(options.keys())
-        )
-        selected_id = options[selected_label]
-        selected_row = next(row for row in rows if row["id"] == selected_id)
+            with st.expander(title, expanded=False):
+                display_analysis_card(row)
+                image_data = get_image_bytes(row.get("image_path"))
+                if image_data:
+                    try:
+                        st.image(
+                            load_image(image_data),
+                            caption=row.get("image_name"),
+                            use_container_width=True,
+                        )
+                    except Exception:
+                        st.warning("No se pudo mostrar la imagen guardada.")
+                else:
+                    st.warning("No se ha podido descargar la captura del almacenamiento.")
 
-        with st.container(border=True):
-            display_analysis_card(selected_row)
-            image_data = get_image_bytes(selected_row.get("image_path"))
-            if image_data:
-                try:
-                    st.image(
-                        load_image(image_data),
-                        caption=selected_row.get("image_name"),
-                        use_container_width=True,
+                st.markdown("**Evaluar esta predicción**")
+                outcome_options = ["Sí, acertó", "No, falló", "No entré"]
+                saved_outcome = evaluation.get("outcome")
+                default_outcome = saved_outcome if saved_outcome in outcome_options else "Sí, acertó"
+                with st.form(f"eval_{row['id']}"):
+                    outcome = st.radio(
+                        "¿La dirección prevista para la siguiente vela 4H se cumplió?",
+                        outcome_options,
+                        index=outcome_options.index(default_outcome),
+                        horizontal=True,
+                        key=f"outcome_{row['id']}",
                     )
-                except Exception:
-                    st.caption("No se pudo mostrar la imagen guardada.")
-            else:
-                st.caption("No se ha podido descargar la captura del almacenamiento.")
-
-        st.markdown("### Evaluar la predicción después de las 4 horas")
-        st.write(
-            "Vuelve a esta captura cuando haya terminado el periodo que querías predecir. "
-            "Indica si acertó la dirección y cuánto llegó a avanzar a favor y en contra."
-        )
-        outcome_options = [
-            "Predicción acertada", "Predicción fallida", "No entrado",
-            "Objetivo alcanzado", "Stop alcanzado", "Operación fallida",
-        ]
-        current_outcome = selected_row.get("outcome")
-        default_index = outcome_options.index(current_outcome) if current_outcome in outcome_options else 0
-
-        # Recupera valores previamente guardados en el campo de texto existente,
-        # sin exigir nuevas columnas ni cambios en la tabla de Supabase.
-        previous_eval = selected_row.get("outcome_notes") or ""
-        def previous_number(label):
-            import re
-            match = re.search(rf"{label}:\s*(-?\d+(?:[.,]\d+)?)", previous_eval)
-            return float(match.group(1).replace(",", ".")) if match else 0.0
-
-        with st.form("outcome_form"):
-            outcome = st.radio(
-                "¿La predicción de dirección se cumplió?",
-                outcome_options,
-                index=default_index,
-                horizontal=False,
-            )
-            favorable_points = st.number_input(
-                "Máximo de puntos que avanzó a favor",
-                min_value=0.0, max_value=10000.0,
-                value=previous_number("A favor"), step=1.0,
-            )
-            adverse_points = st.number_input(
-                "Máximo de puntos que se movió en contra",
-                min_value=0.0, max_value=10000.0,
-                value=previous_number("En contra"), step=1.0,
-            )
-            notes = st.text_input(
-                "Comentario opcional",
-                value="",
-                placeholder="Ej.: primero subió 15 puntos y después giró",
-            )
-            save_result = st.form_submit_button(
-                "Guardar evaluación en el histórico", type="primary", use_container_width=True
-            )
-
-        if save_result:
-            try:
-                evaluation_text = (
-                    f"A favor: {favorable_points:g} puntos | "
-                    f"En contra: {adverse_points:g} puntos"
-                )
-                if notes.strip():
-                    evaluation_text += f" | Nota: {notes.strip()}"
-                save_outcome(
-                    selected_id,
-                    outcome,
-                    "",
-                    None,
-                    evaluation_text,
-                )
-                st.success("Evaluación guardada en Supabase y asociada a esta captura.")
-                st.rerun()
-            except Exception as exc:
-                st.error(f"No se pudo guardar la evaluación: {exc}")
-
-        st.caption(
-            "Puedes corregir el resultado más adelante seleccionando de nuevo la misma captura "
-            "y guardando el resultado actualizado."
-        )
+                    c1, c2 = st.columns(2)
+                    with c1:
+                        favorable = st.number_input(
+                            "Máximo de puntos a favor",
+                            min_value=0.0, max_value=100000.0,
+                            value=float(evaluation.get("favorable_points", 0.0)),
+                            step=1.0, key=f"fav_{row['id']}",
+                        )
+                    with c2:
+                        adverse = st.number_input(
+                            "Máximo de puntos en contra",
+                            min_value=0.0, max_value=100000.0,
+                            value=float(evaluation.get("adverse_points", 0.0)),
+                            step=1.0, key=f"adv_{row['id']}",
+                        )
+                    note = st.text_input(
+                        "Comentario (opcional)",
+                        value=evaluation.get("notes", ""),
+                        key=f"note_{row['id']}",
+                    )
+                    submitted = st.form_submit_button(
+                        "Guardar evaluación de esta captura", type="primary", use_container_width=True
+                    )
+                if submitted:
+                    try:
+                        save_outcome(row["id"], outcome, favorable, adverse, note)
+                        st.success("Evaluación guardada junto a esta captura.")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"No se pudo guardar la evaluación: {exc}")
 
 # -------------------------------------------------------------------
 # ESTADÍSTICAS Y EXPORTACIÓN
