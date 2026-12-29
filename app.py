@@ -43,7 +43,7 @@ except Exception as exc:
     CONNECTION_ERROR = str(exc)
 
 BUCKET = "trading-captures"
-RULE_VERSION = "supabase-training-0.7-nearest-level-zones"
+RULE_VERSION = "supabase-training-0.8-grid-calibrated-levels"
 
 # -------------------------------------------------------------------
 # UTILIDADES
@@ -244,43 +244,63 @@ def visual_diagnostics(image, price_top=None, price_bottom=None):
 
     calibrated = (price_top is not None and price_bottom is not None
                   and float(price_top) > float(price_bottom))
-    # La zona de velas se toma como referencia de calibración vertical.
+    # Cuadrícula horizontal sobre el panel de velas. Los dos precios introducidos
+    # corresponden exactamente al borde superior e inferior de esta zona.
     def price_at(y):
-        if not calibrated: return None
+        if not calibrated:
+            return None
         frac = (y - y0) / max(1, (y1 - y0))
         return float(price_top) + frac * (float(price_bottom) - float(price_top))
 
     annotated = image.convert("RGB").copy()
     draw = ImageDraw.Draw(annotated)
     draw.rectangle((x0, y0, x1, y1), outline=(130, 130, 130), width=1)
+
+    # 8 divisiones para facilitar la lectura visual y comprobar la calibración.
+    grid_count = 8
+    for j in range(grid_count + 1):
+        gy = int(y0 + (y1 - y0) * j / grid_count)
+        draw.line((x0, gy, x1, gy), fill=(115, 115, 115), width=1)
+        if calibrated:
+            gp = price_at(gy)
+            draw.text((x0 + 3, min(y1 - 12, max(y0, gy + 2))),
+                      f"{gp:,.2f}", fill=(255, 230, 80),
+                      stroke_width=1, stroke_fill=(0, 0, 0))
+
     if current_y is not None:
-        draw.line((x0, current_y, x1, current_y), fill=(255, 220, 0), width=2)
-        lines.append("Precio actual estimado: línea amarilla (posición visual, no cotización en directo).")
+        draw.line((x0, current_y, x1, current_y), fill=(255, 220, 0), width=3)
+        cp = price_at(current_y)
+        lines.append(f"Precio actual estimado: {cp:,.2f}" if cp is not None
+                     else "Precio actual: marca amarilla (falta calibrar la escala).")
+
     if supports:
-        lines.append("Soportes más próximos detectados:")
+        lines.append("SOPORTES (del más cercano hacia abajo):")
         for i, z in enumerate(supports, 1):
-            draw.line((x0, z["y"], x1, z["y"]), fill=(30, 190, 110), width=2)
+            draw.line((x0, z["y"], x1, z["y"]), fill=(30, 210, 120), width=3)
             price = price_at(z["y"])
-            label = f"S{i} {price:.2f}" if price is not None else f"S{i} · zona y={z['y']} px"
-            lines.append(f"S{i}: {price:.2f} aprox. ({z['touches']} coincidencias visuales)." if price is not None else f"S{i}: zona aproximada a {z['y']} px desde arriba ({z['touches']} coincidencias); falta calibrar precios.")
-            draw.text((x0 + 4, max(y0, z["y"] - 14)), label, fill=(30, 220, 130), stroke_width=1, stroke_fill=(0,0,0))
+            label = f"S{i} {price:,.2f}" if price is not None else f"S{i}"
+            draw.text((x0 + 5, max(y0, z["y"] - 15)), label,
+                      fill=(40, 255, 140), stroke_width=1, stroke_fill=(0, 0, 0))
+            lines.append(f"S{i}  {price:,.2f}" if price is not None else f"S{i}  pendiente de calibrar")
     else:
-        lines.append("Soportes: no se distinguen suficientes mínimos repetidos cerca del precio actual.")
+        lines.append("Soportes: no se distinguen niveles fiables en esta captura.")
+
     if resistances:
-        lines.append("Resistencias más próximas detectadas:")
+        lines.append("RESISTENCIAS (del más cercano hacia arriba):")
         for i, z in enumerate(resistances, 1):
-            draw.line((x0, z["y"], x1, z["y"]), fill=(235, 75, 75), width=2)
+            draw.line((x0, z["y"], x1, z["y"]), fill=(245, 75, 75), width=3)
             price = price_at(z["y"])
-            label = f"R{i} {price:.2f}" if price is not None else f"R{i} · zona y={z['y']} px"
-            lines.append(f"R{i}: {price:.2f} aprox. ({z['touches']} coincidencias visuales)." if price is not None else f"R{i}: zona aproximada a {z['y']} px desde arriba ({z['touches']} coincidencias); falta calibrar precios.")
-            draw.text((x0 + 4, max(y0, z["y"] - 14)), label, fill=(255, 105, 105), stroke_width=1, stroke_fill=(0,0,0))
+            label = f"R{i} {price:,.2f}" if price is not None else f"R{i}"
+            draw.text((x0 + 5, max(y0, z["y"] - 15)), label,
+                      fill=(255, 115, 115), stroke_width=1, stroke_fill=(0, 0, 0))
+            lines.append(f"R{i}  {price:,.2f}" if price is not None else f"R{i}  pendiente de calibrar")
     else:
-        lines.append("Resistencias: no se distinguen suficientes máximos repetidos cerca del precio actual.")
+        lines.append("Resistencias: no se distinguen niveles fiables en esta captura.")
 
     if not calibrated:
-        lines.append("IMPORTANTE: para convertir las alturas en precios, introduce en el formulario el precio visible en la parte superior e inferior del panel de velas. Sin esa calibración, los niveles son solo zonas en píxeles y no deben usarse como órdenes.")
+        lines.append("CALIBRACIÓN: introduce el precio del borde superior y del borde inferior del panel de velas. La cuadrícula se dibuja igualmente, pero los niveles no mostrarán precios hasta calibrarla.")
     else:
-        lines.append("Los precios son aproximaciones calculadas por interpolación entre los dos valores de escala introducidos; comprueba que esos valores correspondan a los extremos del panel de velas.")
+        lines.append("Cuadrícula calibrada por interpolación entre los dos precios del panel. Comprueba que coincidan con los bordes reales de la zona de velas.")
     lines.append("La detección por píxeles puede confundir indicadores, rejillas o colores de interfaz. Si no coincide visualmente con los giros del precio, descarta el nivel. No constituye una señal ni garantiza que el nivel vaya a respetarse.")
     return "\n".join(lines), annotated
 
@@ -572,12 +592,12 @@ def analysis_section(section):
                 type=["png", "jpg", "jpeg", "webp"],
                 key=f"image_{section}",
             )
-            st.caption("Calibración opcional para mostrar los niveles en precios: usa los valores de la escala del gráfico, arriba y abajo del panel de velas. Si no los conoces, déjalos en 0.")
+            st.caption("CALIBRACIÓN SENCILLA: mira la escala derecha del gráfico e introduce el precio del borde superior y el del borde inferior de la zona de velas. La app dibuja una cuadrícula de 8 divisiones y calcula los precios de los niveles.")
             cal_left, cal_right = st.columns(2)
             with cal_left:
-                scale_top = st.number_input("Precio en la parte superior del panel", value=0.0, format="%.2f", key=f"scale_top_{section}")
+                scale_top = st.number_input("Precio en el borde SUPERIOR de las velas", value=0.0, format="%.2f", key=f"scale_top_{section}")
             with cal_right:
-                scale_bottom = st.number_input("Precio en la parte inferior del panel", value=0.0, format="%.2f", key=f"scale_bottom_{section}")
+                scale_bottom = st.number_input("Precio en el borde INFERIOR de las velas", value=0.0, format="%.2f", key=f"scale_bottom_{section}")
 
         st.markdown("**Registro del análisis**")
         if section == "1D":
