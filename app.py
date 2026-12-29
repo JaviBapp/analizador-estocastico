@@ -43,7 +43,7 @@ except Exception as exc:
     CONNECTION_ERROR = str(exc)
 
 BUCKET = "trading-captures"
-RULE_VERSION = "supabase-training-0.5-full-libraries"
+RULE_VERSION = "supabase-training-0.7-nearest-level-zones"
 
 # -------------------------------------------------------------------
 # UTILIDADES
@@ -157,12 +157,140 @@ def get_target(instrument):
 def section_label(section):
     return "Gráfico 4 horas" if section == "4H" else "Gráfico diario (1D)"
 
+
+def visual_diagnostics(image, price_top=None, price_bottom=None):
+    """Detecta zonas horizontales aproximadas en velas coloreadas.
+
+    La detección es heurística: solo muestra niveles cuando hay suficientes
+    toques/pivotes y nunca inventa precios si no se facilita calibración.
+    """
+    import numpy as np
+    from PIL import ImageDraw
+
+    arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    h, w, _ = arr.shape
+    if h < 300 or w < 300:
+        return ("LECTURA NO CONCLUYENTE: resolución insuficiente para detectar niveles.", image.copy())
+
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    blue = (b > 105) & (b > r * 1.22) & (b > g * 1.08)
+    orange = (r > 145) & (g > 65) & (r > b * 1.35) & (g > b * 1.12)
+    green = (g > 95) & (g > r * 1.25) & (g > b * 1.05)
+    red = (r > 125) & (r > g * 1.35) & (r > b * 1.2)
+
+    y0, y1 = int(h * 0.035), int(h * 0.665)
+    x0, x1 = int(w * 0.04), int(w * 0.89)
+    candle = (green | red)[y0:y1, x0:x1]
+    ch, cw = candle.shape
+    lines = ["DIAGNÓSTICO VISUAL Y ZONAS DE PRECIO (experimental):"]
+
+    # Lectura visual del estocástico, conservada como orientación no calibrada.
+    lower_blue, lower_orange = blue[int(h * 0.68):, :], orange[int(h * 0.68):, :]
+    if int(lower_blue.sum()) > max(18, int(w*h*0.00008)) and int(lower_orange.sum()) > max(18, int(w*h*0.00008)):
+        def last_trace_height(mask):
+            ys, xs = np.where(mask)
+            if not len(xs): return None
+            near = ys[xs >= xs.max() - max(3, int(w*0.015))]
+            return float(np.median(near)) if len(near) else None
+        by, oy = last_trace_height(lower_blue), last_trace_height(lower_orange)
+        if by is not None and oy is not None:
+            lower_h = max(1, h - int(h * 0.68))
+            bpos = 100 * (lower_h - by) / lower_h
+            opos = 100 * (lower_h - oy) / lower_h
+            lines.append(f"Estocástico: posición visual aproximada de los trazos azul {bpos:.0f}/100 y naranja {opos:.0f}/100; no es una lectura numérica calibrada.")
+    else:
+        lines.append("Estocástico: no se aíslan con seguridad los dos trazos.")
+
+    # Extremos por columna de velas; se agrupan por proximidad vertical para
+    # localizar zonas con varios máximos/mínimos coincidentes.
+    tops, bottoms = [], []
+    for x in range(cw):
+        ys = np.flatnonzero(candle[:, x])
+        if len(ys) >= 2:
+            tops.append((x + x0, int(ys.min()) + y0))
+            bottoms.append((x + x0, int(ys.max()) + y0))
+
+    def cluster(points, min_separation=7):
+        if not points: return []
+        bins = {}
+        for x, y in points:
+            key = int(round(y / min_separation))
+            bins.setdefault(key, []).append((x, y))
+        out = []
+        for vals in bins.values():
+            if len(vals) >= 3:
+                out.append({"y": int(round(float(np.median([v[1] for v in vals])))),
+                            "touches": len(vals), "xs": [v[0] for v in vals]})
+        return out
+
+    resistance_zones = cluster(tops)
+    support_zones = cluster(bottoms)
+
+    # Estimación de la altura del último precio usando la última columna con vela.
+    active_cols = [x for x in range(cw) if candle[:, x].sum() >= 2]
+    current_y = None
+    if active_cols:
+        right = max(active_cols)
+        candidates = [x for x in active_cols if x >= right - max(5, int(cw * 0.035))]
+        vals = []
+        for x in candidates:
+            ys = np.flatnonzero(candle[:, x])
+            vals.extend((ys.min() + y0, ys.max() + y0))
+        if vals: current_y = int(np.median(vals))
+
+    # Niveles más próximos en pantalla al precio estimado.
+    supports = sorted([z for z in support_zones if current_y is not None and z["y"] > current_y], key=lambda z: z["y"])[:5]
+    resistances = sorted([z for z in resistance_zones if current_y is not None and z["y"] < current_y], key=lambda z: z["y"], reverse=True)[:5]
+
+    calibrated = (price_top is not None and price_bottom is not None
+                  and float(price_top) > float(price_bottom))
+    # La zona de velas se toma como referencia de calibración vertical.
+    def price_at(y):
+        if not calibrated: return None
+        frac = (y - y0) / max(1, (y1 - y0))
+        return float(price_top) + frac * (float(price_bottom) - float(price_top))
+
+    annotated = image.convert("RGB").copy()
+    draw = ImageDraw.Draw(annotated)
+    draw.rectangle((x0, y0, x1, y1), outline=(130, 130, 130), width=1)
+    if current_y is not None:
+        draw.line((x0, current_y, x1, current_y), fill=(255, 220, 0), width=2)
+        lines.append("Precio actual estimado: línea amarilla (posición visual, no cotización en directo).")
+    if supports:
+        lines.append("Soportes más próximos detectados:")
+        for i, z in enumerate(supports, 1):
+            draw.line((x0, z["y"], x1, z["y"]), fill=(30, 190, 110), width=2)
+            price = price_at(z["y"])
+            label = f"S{i} {price:.2f}" if price is not None else f"S{i} · zona y={z['y']} px"
+            lines.append(f"S{i}: {price:.2f} aprox. ({z['touches']} coincidencias visuales)." if price is not None else f"S{i}: zona aproximada a {z['y']} px desde arriba ({z['touches']} coincidencias); falta calibrar precios.")
+            draw.text((x0 + 4, max(y0, z["y"] - 14)), label, fill=(30, 220, 130), stroke_width=1, stroke_fill=(0,0,0))
+    else:
+        lines.append("Soportes: no se distinguen suficientes mínimos repetidos cerca del precio actual.")
+    if resistances:
+        lines.append("Resistencias más próximas detectadas:")
+        for i, z in enumerate(resistances, 1):
+            draw.line((x0, z["y"], x1, z["y"]), fill=(235, 75, 75), width=2)
+            price = price_at(z["y"])
+            label = f"R{i} {price:.2f}" if price is not None else f"R{i} · zona y={z['y']} px"
+            lines.append(f"R{i}: {price:.2f} aprox. ({z['touches']} coincidencias visuales)." if price is not None else f"R{i}: zona aproximada a {z['y']} px desde arriba ({z['touches']} coincidencias); falta calibrar precios.")
+            draw.text((x0 + 4, max(y0, z["y"] - 14)), label, fill=(255, 105, 105), stroke_width=1, stroke_fill=(0,0,0))
+    else:
+        lines.append("Resistencias: no se distinguen suficientes máximos repetidos cerca del precio actual.")
+
+    if not calibrated:
+        lines.append("IMPORTANTE: para convertir las alturas en precios, introduce en el formulario el precio visible en la parte superior e inferior del panel de velas. Sin esa calibración, los niveles son solo zonas en píxeles y no deben usarse como órdenes.")
+    else:
+        lines.append("Los precios son aproximaciones calculadas por interpolación entre los dos valores de escala introducidos; comprueba que esos valores correspondan a los extremos del panel de velas.")
+    lines.append("La detección por píxeles puede confundir indicadores, rejillas o colores de interfaz. Si no coincide visualmente con los giros del precio, descarta el nivel. No constituye una señal ni garantiza que el nivel vaya a respetarse.")
+    return "\n".join(lines), annotated
+
 # -------------------------------------------------------------------
 # ESTADO DE CONEXIÓN
 # -------------------------------------------------------------------
 with st.sidebar:
     st.header("Configuración")
     st.info("Objetivos iniciales: DAX +20 puntos · NASDAQ 100 +40 puntos.")
+    st.caption("Análisis visual experimental: estima zonas horizontales desde píxeles. Los precios requieren calibración manual y revisión visual.")
     st.caption(
         "Los objetivos no se modificarán automáticamente. Solo se podrán proponer "
         "cambios cuando haya suficientes resultados y se validen."
@@ -444,6 +572,12 @@ def analysis_section(section):
                 type=["png", "jpg", "jpeg", "webp"],
                 key=f"image_{section}",
             )
+            st.caption("Calibración opcional para mostrar los niveles en precios: usa los valores de la escala del gráfico, arriba y abajo del panel de velas. Si no los conoces, déjalos en 0.")
+            cal_left, cal_right = st.columns(2)
+            with cal_left:
+                scale_top = st.number_input("Precio en la parte superior del panel", value=0.0, format="%.2f", key=f"scale_top_{section}")
+            with cal_right:
+                scale_bottom = st.number_input("Precio en la parte inferior del panel", value=0.0, format="%.2f", key=f"scale_bottom_{section}")
 
         st.markdown("**Registro del análisis**")
         if section == "1D":
@@ -624,6 +758,10 @@ def analysis_section(section):
             try:
                 img = load_image(image_bytes)
                 check_message = check_image(img)
+                top_cal = scale_top if scale_top > 0 else None
+                bottom_cal = scale_bottom if scale_bottom > 0 else None
+                vision_report, marked_image = visual_diagnostics(img, top_cal, bottom_cal)
+                reasoning = (reasoning.strip() + "\n\n" + vision_report).strip()
                 digest = image_digest(image_bytes)
                 existing = fetch_rows(section=section, instrument=instrument, limit=5000)
                 duplicate = any(
@@ -667,6 +805,9 @@ def analysis_section(section):
                             pass
                         raise
                     st.success("Análisis y captura guardados en Supabase.")
+                    st.markdown("**Vista de niveles detectados (orientativa)**")
+                    st.image(marked_image, use_container_width=True)
+                    st.text(vision_report)
                     st.caption(check_message)
             except Exception as exc:
                 st.error(f"No se pudo guardar el análisis: {exc}")
@@ -945,8 +1086,9 @@ with tab_stats:
 
 st.divider()
 st.caption(
-    "Versión de registro y entrenamiento conectada a Supabase, con bibliotecas técnicas independientes "
-    "para 4H y 1D. La biblioteca es material de consulta: la app todavía no interpreta automáticamente "
-    "la captura ni consulta XTB, cotizaciones o noticias en tiempo real. Las decisiones son experimentales "
-    "y deben validarse."
+    "Versión 0.6: registro y entrenamiento en Supabase, bibliotecas técnicas independientes 4H/1D "
+    "y detección experimental de hasta cinco zonas de soporte y resistencia por proximidad. La conversión "
+    "a precios requiere calibración manual de la escala y revisión visual; no reconoce de forma validada "
+    "patrones de velas ni consulta XTB, cotizaciones o noticias. "
+    "No genera señales fiables; valida cualquier lectura manualmente."
 )
