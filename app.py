@@ -43,7 +43,7 @@ except Exception as exc:
     CONNECTION_ERROR = str(exc)
 
 BUCKET = "trading-captures"
-RULE_VERSION = "supabase-training-0.8-grid-calibrated-levels"
+RULE_VERSION = "supabase-training-0.9-two-anchor-candle-calibration"
 
 # -------------------------------------------------------------------
 # UTILIDADES
@@ -158,7 +158,7 @@ def section_label(section):
     return "Gráfico 4 horas" if section == "4H" else "Gráfico diario (1D)"
 
 
-def visual_diagnostics(image, price_top=None, price_bottom=None):
+def visual_diagnostics(image, current_price=None, last_candle_low=None):
     """Detecta zonas horizontales aproximadas en velas coloreadas.
 
     La detección es heurística: solo muestra niveles cuando hay suficientes
@@ -227,7 +227,12 @@ def visual_diagnostics(image, price_top=None, price_bottom=None):
     support_zones = cluster(bottoms)
 
     # Estimación de la altura del último precio usando la última columna con vela.
-    active_cols = [x for x in range(cw) if candle[:, x].sum() >= 2]
+    active_cols = []
+    for x in range(cw):
+        col_ys = np.flatnonzero(candle[:, x])
+        # Ignora los puntos aislados de la línea horizontal de precio actual.
+        if len(col_ys) >= 2 and int(col_ys.max() - col_ys.min()) >= 5:
+            active_cols.append(x)
     current_y = None
     if active_cols:
         right = max(active_cols)
@@ -242,21 +247,55 @@ def visual_diagnostics(image, price_top=None, price_bottom=None):
     supports = sorted([z for z in support_zones if current_y is not None and z["y"] > current_y], key=lambda z: z["y"])[:5]
     resistances = sorted([z for z in resistance_zones if current_y is not None and z["y"] < current_y], key=lambda z: z["y"], reverse=True)[:5]
 
-    calibrated = (price_top is not None and price_bottom is not None
-                  and float(price_top) > float(price_bottom))
-    # Cuadrícula horizontal sobre el panel de velas. Los dos precios introducidos
-    # corresponden exactamente al borde superior e inferior de esta zona.
+    # Calibración con dos anclas que el usuario puede leer en su gráfico:
+    # (1) precio actual de la etiqueta/línea horizontal y (2) mínimo de la
+    # última vela visible, situada a la derecha del panel.
+    green_crop = green[y0:y1, x0:x1]
+    row_counts = green_crop.sum(axis=1)
+    row_xs = [np.flatnonzero(green_crop[i]) for i in range(ch)]
+    line_candidates = []
+    for i, count in enumerate(row_counts):
+        xs_line = row_xs[i]
+        if count >= max(10, int(cw * 0.07)) and len(xs_line) and (xs_line.max() - xs_line.min()) >= int(cw * 0.55):
+            line_candidates.append((int(count), int(i + y0)))
+    detected_current_y = None
+    if line_candidates:
+        # La línea de precio actual suele ser la línea verde más extendida.
+        detected_current_y = max(line_candidates, key=lambda z: z[0])[1]
+
+    detected_low_y = None
+    if active_cols:
+        right = max(active_cols)
+        # Tomar las columnas de la última vela, no las de la escala de precios.
+        last_cols = [x for x in active_cols if right - max(3, int(cw * 0.018)) <= x <= right]
+        lows = []
+        for x in last_cols:
+            ys = np.flatnonzero(candle[:, x])
+            if len(ys):
+                lows.append(int(ys.max() + y0))
+        if lows:
+            detected_low_y = int(np.median(lows))
+
+    anchor_current_y = detected_current_y if detected_current_y is not None else current_y
+    calibrated = (
+        current_price is not None and last_candle_low is not None
+        and float(current_price) > float(last_candle_low)
+        and anchor_current_y is not None and detected_low_y is not None
+        and detected_low_y > anchor_current_y
+    )
+
     def price_at(y):
         if not calibrated:
             return None
-        frac = (y - y0) / max(1, (y1 - y0))
-        return float(price_top) + frac * (float(price_bottom) - float(price_top))
+        return float(current_price) + (int(y) - anchor_current_y) * (
+            float(last_candle_low) - float(current_price)
+        ) / (detected_low_y - anchor_current_y)
 
     annotated = image.convert("RGB").copy()
     draw = ImageDraw.Draw(annotated)
     draw.rectangle((x0, y0, x1, y1), outline=(130, 130, 130), width=1)
 
-    # 8 divisiones para facilitar la lectura visual y comprobar la calibración.
+    # Cuadrícula horizontal con precios interpolados entre las dos anclas.
     grid_count = 8
     for j in range(grid_count + 1):
         gy = int(y0 + (y1 - y0) * j / grid_count)
@@ -267,9 +306,12 @@ def visual_diagnostics(image, price_top=None, price_bottom=None):
                       f"{gp:,.2f}", fill=(255, 230, 80),
                       stroke_width=1, stroke_fill=(0, 0, 0))
 
-    if current_y is not None:
-        draw.line((x0, current_y, x1, current_y), fill=(255, 220, 0), width=3)
-        cp = price_at(current_y)
+    if detected_low_y is not None:
+        draw.line((x0, detected_low_y, x1, detected_low_y), fill=(70, 220, 255), width=2)
+        draw.text((x0 + 5, min(y1 - 14, detected_low_y + 3)), "ANCLA: mínimo última vela", fill=(70, 220, 255), stroke_width=1, stroke_fill=(0, 0, 0))
+    if anchor_current_y is not None:
+        draw.line((x0, anchor_current_y, x1, anchor_current_y), fill=(255, 220, 0), width=3)
+        cp = price_at(anchor_current_y)
         lines.append(f"Precio actual estimado: {cp:,.2f}" if cp is not None
                      else "Precio actual: marca amarilla (falta calibrar la escala).")
 
@@ -298,9 +340,9 @@ def visual_diagnostics(image, price_top=None, price_bottom=None):
         lines.append("Resistencias: no se distinguen niveles fiables en esta captura.")
 
     if not calibrated:
-        lines.append("CALIBRACIÓN: introduce el precio del borde superior y del borde inferior del panel de velas. La cuadrícula se dibuja igualmente, pero los niveles no mostrarán precios hasta calibrarla.")
+        lines.append("CALIBRACIÓN PENDIENTE: introduce el precio actual de la línea horizontal y el mínimo de la última vela visible. La app debe localizar ambas alturas en la imagen; comprueba que las marcas amarilla y de mínimo coincidan con el gráfico.")
     else:
-        lines.append("Cuadrícula calibrada por interpolación entre los dos precios del panel. Comprueba que coincidan con los bordes reales de la zona de velas.")
+        lines.append(f"Calibración por dos anclas: precio actual {float(current_price):,.2f} y mínimo de la última vela {float(last_candle_low):,.2f}. La escala se interpola entre ambas alturas detectadas.")
     lines.append("La detección por píxeles puede confundir indicadores, rejillas o colores de interfaz. Si no coincide visualmente con los giros del precio, descarta el nivel. No constituye una señal ni garantiza que el nivel vaya a respetarse.")
     return "\n".join(lines), annotated
 
@@ -310,7 +352,7 @@ def visual_diagnostics(image, price_top=None, price_bottom=None):
 with st.sidebar:
     st.header("Configuración")
     st.info("Objetivos iniciales: DAX +20 puntos · NASDAQ 100 +40 puntos.")
-    st.caption("Análisis visual experimental: estima zonas horizontales desde píxeles. Los precios requieren calibración manual y revisión visual.")
+    st.caption("Análisis visual experimental: calibra precios con dos anclas: precio actual y mínimo de la última vela visible. Requiere revisión visual.")
     st.caption(
         "Los objetivos no se modificarán automáticamente. Solo se podrán proponer "
         "cambios cuando haya suficientes resultados y se validen."
@@ -592,12 +634,12 @@ def analysis_section(section):
                 type=["png", "jpg", "jpeg", "webp"],
                 key=f"image_{section}",
             )
-            st.caption("CALIBRACIÓN SENCILLA: mira la escala derecha del gráfico e introduce el precio del borde superior y el del borde inferior de la zona de velas. La app dibuja una cuadrícula de 8 divisiones y calcula los precios de los niveles.")
+            st.caption("CALIBRACIÓN: introduce el precio que marca la línea horizontal del precio actual (etiqueta derecha) y el mínimo de la última vela visible, la más a la derecha. No introduzcas el mínimo de todo el gráfico.")
             cal_left, cal_right = st.columns(2)
             with cal_left:
-                scale_top = st.number_input("Precio en el borde SUPERIOR de las velas", value=0.0, format="%.2f", key=f"scale_top_{section}")
+                current_price_input = st.number_input("Precio actual (línea horizontal / etiqueta derecha)", value=0.0, format="%.2f", key=f"current_price_{section}")
             with cal_right:
-                scale_bottom = st.number_input("Precio en el borde INFERIOR de las velas", value=0.0, format="%.2f", key=f"scale_bottom_{section}")
+                candle_low_input = st.number_input("Mínimo de la última vela visible (mecha inferior)", value=0.0, format="%.2f", key=f"last_candle_low_{section}")
 
         st.markdown("**Registro del análisis**")
         if section == "1D":
@@ -778,9 +820,9 @@ def analysis_section(section):
             try:
                 img = load_image(image_bytes)
                 check_message = check_image(img)
-                top_cal = scale_top if scale_top > 0 else None
-                bottom_cal = scale_bottom if scale_bottom > 0 else None
-                vision_report, marked_image = visual_diagnostics(img, top_cal, bottom_cal)
+                current_cal = current_price_input if current_price_input > 0 else None
+                low_cal = candle_low_input if candle_low_input > 0 else None
+                vision_report, marked_image = visual_diagnostics(img, current_cal, low_cal)
                 reasoning = (reasoning.strip() + "\n\n" + vision_report).strip()
                 digest = image_digest(image_bytes)
                 existing = fetch_rows(section=section, instrument=instrument, limit=5000)
