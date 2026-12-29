@@ -43,7 +43,7 @@ except Exception as exc:
     CONNECTION_ERROR = str(exc)
 
 BUCKET = "trading-captures"
-RULE_VERSION = "supabase-training-1.1-stochastic-only-4h-forecast"
+RULE_VERSION = "supabase-training-1.2-stochastic-expanded-window"
 
 # -------------------------------------------------------------------
 # UTILIDADES
@@ -387,16 +387,27 @@ def stochastic_only_analysis(image):
     if len(ids)<35:
         return "NO CONCLUYENTE: hay menos de 35 puntos legibles de ambas líneas.",annotated,"ESPERAR","No evaluable"
     end=int(ids[-1]); start=int(ids[0])
-    # No usar el futuro: todas las medidas terminan en el último píxel observado.
-    n=min(35,end-start+1)
-    ix=np.arange(end-n+1,end+1)
+    # No usar el futuro. Analizar una ventana proporcional a la anchura de
+    # la captura: 35 píxeles eran insuficientes en capturas ampliadas o
+    # escaladas, aunque las dos ondas se vieran completas.
+    chart_width=end-start+1
+    n=min(chart_width, max(90, int(chart_width*0.18)))
+    tail_start=max(start, end-n+1)
+    ix=np.arange(tail_start,end+1)
     ix=ix[valid[ix]]
+    # Si hay huecos por cuadrícula/antialiasing, ampliar la ventana una vez.
     if len(ix)<20:
-        return "NO CONCLUYENTE: tramo final insuficiente.",annotated,"ESPERAR","No evaluable"
+        tail_start=max(start, end-max(n, int(chart_width*0.30))+1)
+        ix=np.arange(tail_start,end+1)
+        ix=ix[valid[ix]]
+    if len(ix)<20:
+        return ("NO CONCLUYENTE: no hay suficientes puntos coincidentes de las dos líneas "
+                "en el extremo derecho. Comprueba que ambas llegan hasta el final de la captura."),annotated,"ESPERAR","No evaluable"
     kv=k[ix]; dv=d[ix]
     def slope(a):
-        x=np.arange(len(a),dtype=float)
-        return float(np.polyfit(x,a,1)[0])
+        # Usar la distancia real entre columnas, no comprimir los huecos.
+        x=ix.astype(float)
+        return float(np.polyfit(x-x[0],a,1)[0])
     sk,sd=slope(kv),slope(dv)
     spread=float(kv[-1]-dv[-1])
     delta=float(kv[-1]-kv[-min(6,len(kv))])
