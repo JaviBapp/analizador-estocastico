@@ -44,7 +44,7 @@ except Exception as exc:
     CONNECTION_ERROR = str(exc)
 
 BUCKET = "trading-captures"
-RULE_VERSION = "supabase-training-1.5-inline-history-evaluation"
+RULE_VERSION = "supabase-learning-2.0-pattern-memory"
 
 # -------------------------------------------------------------------
 # UTILIDADES
@@ -104,16 +104,156 @@ def insert_analysis(record):
     supabase.table("analyses").insert(record).execute()
 
 EVAL_MARKER = "\n\n[[TRAINING_EVALUATION]]"
+FEATURE_MARKER = "\n\n[[LEARNING_FEATURES]]"
 
 def read_evaluation(row):
-    """Lee la evaluación desde reasoning, una columna que ya existe en la tabla."""
+    """Lee la evaluación embebida y, como compatibilidad, resultados de versiones antiguas."""
     raw = row.get("reasoning") or ""
-    if EVAL_MARKER not in raw:
-        return {}
+    if EVAL_MARKER in raw:
+        try:
+            return json.loads(raw.split(EVAL_MARKER, 1)[1].strip())
+        except Exception:
+            pass
+    legacy = row.get("outcome")
+    legacy_map = {
+        "Predicción acertada": "Sí, acertó",
+        "Objetivo alcanzado": "Sí, acertó",
+        "Predicción fallida": "No, falló",
+        "Stop alcanzado": "No, falló",
+        "Operación fallida": "No, falló",
+        "No entrado": "No entré",
+    }
+    if legacy in legacy_map:
+        return {
+            "outcome": legacy_map[legacy],
+            "notes": row.get("outcome_notes") or row.get("outcome_reason") or "",
+            "favorable_points": float(row.get("favorable_points") or 0),
+            "adverse_points": float(row.get("adverse_points") or 0),
+        }
+    return {}
+
+def read_learning_features(row):
+    """Recupera el vector de la captura sin alterar el razonamiento original."""
+    raw = row.get("reasoning") or ""
+    if FEATURE_MARKER not in raw:
+        return None
     try:
-        return json.loads(raw.split(EVAL_MARKER, 1)[1].strip())
+        payload = raw.split(FEATURE_MARKER, 1)[1].split(EVAL_MARKER, 1)[0].strip()
+        obj = json.loads(payload)
+        values = obj.get("vector")
+        if isinstance(values, list) and len(values) >= 20:
+            return [float(x) for x in values]
     except Exception:
-        return {}
+        pass
+    return None
+
+
+def append_learning_features(reasoning, features):
+    base = (reasoning or "").split(FEATURE_MARKER, 1)[0].split(EVAL_MARKER, 1)[0].rstrip()
+    if not features or not features.get("vector"):
+        return base or None
+    return base + FEATURE_MARKER + json.dumps(features, ensure_ascii=False, separators=(",", ":"))
+
+
+def backfill_learning_features(rows, section, max_backfill=35):
+    """Extrae huellas de capturas antiguas evaluadas para aprovechar el historial previo."""
+    processed = 0
+    for row in rows:
+        if processed >= max_backfill:
+            break
+        ev = read_evaluation(row)
+        if ev.get("outcome") not in ("Sí, acertó", "No, falló"):
+            continue
+        if str(row.get("decision") or "").upper() not in ("ALCISTA", "BAJISTA"):
+            continue
+        if read_learning_features(row):
+            continue
+        image_data = get_image_bytes(row.get("image_path"))
+        if not image_data:
+            continue
+        try:
+            features = stochastic_learning_features(load_image(image_data), section)
+        except Exception:
+            features = None
+        if not features:
+            continue
+        raw = row.get("reasoning") or ""
+        if FEATURE_MARKER not in raw:
+            feature_text = FEATURE_MARKER + json.dumps(features, ensure_ascii=False, separators=(",", ":"))
+            if EVAL_MARKER in raw:
+                base, evaluation_text = raw.split(EVAL_MARKER, 1)
+                updated_reasoning = base.rstrip() + feature_text + EVAL_MARKER + evaluation_text
+            else:
+                updated_reasoning = raw.rstrip() + feature_text
+            try:
+                supabase.table("analyses").update({"reasoning": updated_reasoning}).eq("id", row["id"]).execute()
+                row["reasoning"] = updated_reasoning
+                processed += 1
+            except Exception:
+                # El entrenamiento de esta sesión sigue usando la huella calculada en memoria.
+                row["reasoning"] = raw.rstrip() + feature_text
+                processed += 1
+    return processed
+
+
+def learn_from_history(features, rows, current_decision):
+    """Votación k-NN prudente con capturas evaluadas del mismo mercado y marco temporal."""
+    import numpy as np
+    if not features or not features.get("vector"):
+        return current_decision, "Sin aprendizaje: no se pudo extraer una huella legible de la imagen.", 0
+    current = np.asarray(features["vector"], dtype=float)
+    examples = []
+    for row in rows:
+        ev = read_evaluation(row)
+        outcome = ev.get("outcome")
+        old_decision = str(row.get("decision") or "").upper()
+        if outcome not in ("Sí, acertó", "No, falló") or old_decision not in ("ALCISTA", "BAJISTA"):
+            continue
+        old = read_learning_features(row)
+        if not old or len(old) != len(current):
+            continue
+        # Si la predicción anterior acertó, su dirección fue la observada;
+        # si falló, la dirección observada fue la contraria.
+        label = old_decision if outcome == "Sí, acertó" else ("BAJISTA" if old_decision == "ALCISTA" else "ALCISTA")
+        dist = float(np.mean(np.abs(current - np.asarray(old, dtype=float))))
+        similarity = max(0.0, 1.0 - dist / 38.0)
+        # Los recorridos máximos aportados por el usuario ponderan la fuerza
+        # del ejemplo: un movimiento más amplio en la dirección observada pesa más.
+        favorable = max(0.0, float(ev.get("favorable_points", 0) or 0))
+        adverse = max(0.0, float(ev.get("adverse_points", 0) or 0))
+        excursion_total = favorable + adverse
+        if excursion_total > 0:
+            balance = abs(favorable - adverse) / excursion_total
+            agrees_with_label = (favorable >= adverse) if outcome == "Sí, acertó" else (adverse >= favorable)
+            point_quality = (0.55 + 0.45 * balance) if agrees_with_label else (0.25 + 0.20 * balance)
+        else:
+            point_quality = 0.70  # evaluación direccional válida, sin puntos introducidos
+        examples.append((similarity, label, dist, point_quality))
+    if len(examples) < 6:
+        return current_decision, f"Aprendizaje en preparación: {len(examples)} capturas evaluadas útiles; hacen falta al menos 6.", len(examples)
+    examples.sort(key=lambda x: x[0], reverse=True)
+    nearest = [x for x in examples[:7] if x[0] >= 0.62]
+    if len(nearest) < 3:
+        return current_decision, f"Hay {len(examples)} ejemplos, pero no suficientes patrones históricos parecidos a esta captura.", len(examples)
+    weights = {"ALCISTA": 0.0, "BAJISTA": 0.0}
+    for sim, label, _, point_quality in nearest:
+        weights[label] += (sim ** 2) * point_quality
+    total = sum(weights.values())
+    winner = max(weights, key=weights.get)
+    agreement = weights[winner] / total if total else 0.0
+    if agreement < 0.65:
+        return current_decision, f"Historial parecido mixto ({len(nearest)} casos); el aprendizaje no cambia la señal.", len(examples)
+    if current_decision in ("ALCISTA", "BAJISTA") and current_decision != winner:
+        adjusted = "ESPERAR"
+        note = f"El histórico similar contradice la señal inicial ({winner}, acuerdo ponderado {agreement:.0%}; ponderado por puntos a favor/en contra); se reduce el riesgo y se pasa a ESPERAR."
+    elif current_decision == "ESPERAR":
+        adjusted = winner
+        note = f"El patrón histórico similar favorece {winner} (acuerdo ponderado {agreement:.0%}; {len(nearest)} casos, ponderados también por puntos a favor/en contra)."
+    else:
+        adjusted = current_decision
+        note = f"El histórico similar respalda {winner} (acuerdo ponderado {agreement:.0%}; {len(nearest)} casos)."
+    return adjusted, note, len(examples)
+
 
 def save_outcome(analysis_id, outcome, favorable_points, adverse_points, notes):
     rows = supabase.table("analyses").select("reasoning").eq("id", analysis_id).limit(1).execute().data or []
@@ -177,7 +317,7 @@ def display_analysis_card(row):
     if row.get("stop_level"):
         st.write(f"Stop: {row['stop_level']}")
     if row.get("reasoning") and row.get("section") != "4H":
-        clean_reasoning = row["reasoning"].split(EVAL_MARKER, 1)[0].strip()
+        clean_reasoning = row["reasoning"].split(FEATURE_MARKER, 1)[0].split(EVAL_MARKER, 1)[0].strip()
         if clean_reasoning:
             st.write(clean_reasoning)
     if row.get("outcome_reason"):
@@ -370,7 +510,7 @@ def visual_diagnostics(image, current_price=None, last_candle_low=None):
 
 
 
-def stochastic_only_analysis(image):
+def stochastic_only_analysis(image, timeframe="4H"):
     """Lectura heurística de una captura que contiene SOLO el panel estocástico.
 
     Reconstruye trazos azul/naranja a partir de píxeles. La salida es una
@@ -384,7 +524,7 @@ def stochastic_only_analysis(image):
     h, w, _ = arr.shape
     annotated = img.copy()
     draw = ImageDraw.Draw(annotated)
-    if h < 180 or w < 350:
+    if h < 120 or w < 350:
         return "NO CONCLUYENTE: captura demasiado pequeña.", annotated, "ESPERAR", "No evaluable"
 
     r, g, b = arr[:,:,0], arr[:,:,1], arr[:,:,2]
@@ -578,7 +718,7 @@ def stochastic_only_analysis(image):
             xx=int(x0+j); yy=int(y0+ph*(1-series[j]/100)); pts.append((xx,yy))
         if len(pts)>1: draw.line(pts,fill=color,width=3)
     paint(k,(30,145,255)); paint(d,(255,145,25))
-    lines=[f"SEÑAL INTERNA PARA LA PRÓXIMA VELA 4H: {decision}",
+    lines=[f"SEÑAL INTERNA PARA LA PRÓXIMA VELA {timeframe}: {decision}",
            f"Confluencia interna: {confidence} (no equivale a probabilidad de acierto).",
            f"Lectura estimada: %K {kv[-1]:.1f} · %D {dv[-1]:.1f} · amplitud {amp:.1f}/100.",
            f"Pendiente normalizada por 100 píxeles: %K {slope_k_100:+.2f} · %D {slope_d_100:+.2f}; aceleración {accel:+.2f}.",
@@ -587,6 +727,78 @@ def stochastic_only_analysis(image):
     lines.append("La señal se basa solo en el estocástico de la imagen. No verifica divergencias reales con el precio ni anticipa noticias, gaps o cambios bruscos.")
     lines.append("No existe predicción exacta garantizada; la señal debe validarse con resultados históricos.")
     return "\n".join(lines),annotated,decision,confidence
+
+
+def extract_stochastic_panel(image, section):
+    """En diario recorta el panel inferior del estocástico; en 4H recibe el panel aislado."""
+    if section == "1D":
+        w, h = image.size
+        top, bottom = int(h * 0.68), int(h * 0.95)
+        left, right = int(w * 0.025), int(w * 0.94)
+        if bottom - top >= 80 and right - left >= 250:
+            return image.crop((left, top, right, bottom))
+    return image
+
+
+def stochastic_learning_features(image, section):
+    """Huella numérica reproducible de %K/%D para comparar capturas pasadas."""
+    import numpy as np
+    panel = extract_stochastic_panel(image, section).convert("RGB")
+    arr = np.asarray(panel, dtype=np.uint8)
+    h, w, _ = arr.shape
+    if h < 70 or w < 180:
+        return None
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    y0, y1 = int(h * .04), int(h * .96)
+    x0, x1 = int(w * .025), int(w * .975)
+    rr, gg, bb = r[y0:y1, x0:x1], g[y0:y1, x0:x1], b[y0:y1, x0:x1]
+    blue = (bb > 70) & (bb > rr * 1.12) & (bb > gg * 1.02) & ((bb - rr) > 15)
+    orange = (rr > 115) & (gg > 45) & (rr > bb * 1.12) & (gg > bb * 1.05) & ((rr - bb) > 25)
+    def trace(mask):
+        vals = np.full(mask.shape[1], np.nan)
+        for x in range(mask.shape[1]):
+            ys = np.flatnonzero(mask[:, x])
+            if 0 < len(ys) <= 24:
+                vals[x] = float(np.median(ys))
+        good = np.flatnonzero(np.isfinite(vals))
+        if len(good) < max(30, int(mask.shape[1] * .15)):
+            return None
+        for a, z in zip(good[:-1], good[1:]):
+            if z - a <= 10:
+                vals[a:z+1] = np.interp(np.arange(a, z+1), [a, z], [vals[a], vals[z]])
+        good = np.flatnonzero(np.isfinite(vals))
+        if len(good) < 30:
+            return None
+        vals = vals[good[0]:good[-1]+1]
+        # Interpolación de huecos residuales cortos y escala 0..100.
+        finite = np.flatnonzero(np.isfinite(vals))
+        if len(finite) < 30:
+            return None
+        vals = np.interp(np.arange(len(vals)), finite, vals[finite])
+        return 100.0 * (h * .92 - vals) / max(1.0, h * .92 - h * .08)
+    k, d = trace(blue), trace(orange)
+    if k is None or d is None:
+        return None
+    n = min(len(k), len(d))
+    if n < 30:
+        return None
+    k, d = k[-n:], d[-n:]
+    def resample(a, count=32):
+        return np.interp(np.linspace(0, len(a)-1, count), np.arange(len(a)), a)
+    def slope(a):
+        return float(np.polyfit(np.arange(len(a)), a, 1)[0] * 100)
+    tail = k[-max(8, n // 5):]
+    tail_d = d[-max(8, n // 5):]
+    amp = float(np.percentile(tail, 90) - np.percentile(tail, 10))
+    accel = float((tail[-1] - tail[-5]) - (tail[-5] - tail[-9])) if len(tail) >= 9 else 0.0
+    vector = list(resample(k)) + list(resample(d)) + [
+        float(k[-1]), float(d[-1]), slope(k), slope(d),
+        float(k[-1] - d[-1]), float(k[-1] - k[-min(6, n)]),
+        amp, accel, float(np.std(tail)),
+        float(np.mean(k[-10:])), float(np.mean(d[-10:])),
+    ]
+    vector = [round(float(x), 3) for x in vector]
+    return {"version": 1, "section": section, "vector": vector}
 
 
 def wave_theory_text():
@@ -966,96 +1178,26 @@ Amplitud creciente:    /\   /\    /\  expansión""")
                 key=f"time_{section}",
             )
             image_file = st.file_uploader(
-                "Subir SOLO captura del estocástico" if section == "4H" else "Subir captura del gráfico",
+                "Subir SOLO captura del estocástico" if section == "4H" else "Subir gráfico diario completo con el estocástico visible",
                 type=["png", "jpg", "jpeg", "webp"],
                 key=f"image_{section}",
             )
-            st.caption("4H: sube la captura ampliada del estocástico, con las dos líneas y sus datos visibles en la esquina superior izquierda si aparecen. El análisis detallado queda interno; aquí solo verás la dirección estimada de la próxima vela.")
+            st.caption("4H: captura ampliada del estocástico. Diario: gráfico completo con el panel estocástico visible en la zona inferior. En ambos casos recibirás ALCISTA, BAJISTA o ESPERAR para la próxima vela.")
 
         st.markdown("**Registro del análisis**")
         if section == "1D":
             st.info(
-                "Estrategia nocturna: evaluación previa al cierre para decidir si existe "
-                "un escenario largo, corto o si es mejor no entrar. La recomendación se "
-                "calcula con las lecturas que introduzcas; todavía no interpreta la foto por sí sola."
+                "Sube el gráfico diario completo. La aplicación localizará el panel inferior "
+                "del estocástico, analizará sus ondas y dará una dirección para la próxima vela diaria. "
+                "No tendrás que introducir manualmente indicadores."
             )
-            st.markdown("**Lectura del gráfico diario**")
-            trend = st.selectbox(
-                "Tendencia principal",
-                ["No identificada", "Alcista", "Bajista", "Lateral"],
-                key="daily_trend",
-            )
-            bollinger = st.selectbox(
-                "Precio respecto a Bollinger",
-                [
-                    "No identificado",
-                    "Por encima de la banda central",
-                    "Por debajo de la banda central",
-                    "Rechazo en banda superior",
-                    "Rechazo en banda inferior",
-                    "Bandas estrechas / compresión",
-                    "Ruptura de banda",
-                ],
-                key="daily_bollinger",
-            )
-            stochastic = st.selectbox(
-                "Estocástico 10,3,3",
-                [
-                    "No identificado",
-                    "Cruce alcista / giro al alza",
-                    "Cruce bajista / giro a la baja",
-                    "Subiendo",
-                    "Bajando",
-                    "Sobrecompra",
-                    "Sobreventa",
-                    "Divergencia posible",
-                ],
-                key="daily_stochastic",
-            )
-            candle = st.selectbox(
-                "Patrón de la última vela diaria",
-                [
-                    "No identificado",
-                    "Vela alcista amplia",
-                    "Vela bajista amplia",
-                    "Martillo",
-                    "Martillo invertido",
-                    "Estrella fugaz",
-                    "Envolvente alcista",
-                    "Envolvente bajista",
-                    "Doji / indecisión",
-                ],
-                key="daily_candle",
-            )
-            levels = st.selectbox(
-                "Situación respecto a soportes y resistencias",
-                [
-                    "No identificada",
-                    "Cerca de soporte",
-                    "Cerca de resistencia",
-                    "Ruptura confirmada de resistencia",
-                    "Ruptura confirmada de soporte",
-                    "Entre niveles, con recorrido disponible",
-                ],
-                key="daily_levels",
-            )
-            overnight_risk = st.selectbox(
-                "Riesgo conocido para la noche",
-                [
-                    "No revisado",
-                    "Sin evento relevante conocido",
-                    "Hay noticia / evento importante",
-                ],
-                key="daily_overnight_risk",
-            )
-            st.caption(
-                "La puntuación es una primera ayuda basada en tus observaciones, no una "
-                "predicción ni una lectura automática de la imagen. Si no reconoces un elemento, "
-                "déjalo en «No identificado»."
-            )
-            decision = "Pendiente de lectura"
+            decision = "Pendiente de análisis automático"
         else:
-            st.info("La decisión 4H se calculará automáticamente a partir de la imagen del estocástico. No tendrás que elegir Largo/Corto manualmente.")
+            st.info(
+                "La decisión 4H se calcula automáticamente desde la captura ampliada del "
+                "estocástico. El historial de resultados similares podrá ajustar la señal cuando "
+                "haya suficientes ejemplos evaluados."
+            )
             decision = "Pendiente de análisis automático"
         entry_level = st.text_input(
             "Nivel de entrada (opcional; no se calcula desde el estocástico)",
@@ -1082,61 +1224,6 @@ Amplitud creciente:    /\   /\    /\  expansión""")
         )
 
     if submitted:
-        daily_score = None
-        daily_details = ""
-        if section == "1D":
-            long_score = 0
-            short_score = 0
-
-            if trend == "Alcista":
-                long_score += 2
-            elif trend == "Bajista":
-                short_score += 2
-
-            if bollinger in ("Por encima de la banda central", "Rechazo en banda inferior"):
-                long_score += 1
-            elif bollinger in ("Por debajo de la banda central", "Rechazo en banda superior"):
-                short_score += 1
-
-            if stochastic in ("Cruce alcista / giro al alza", "Subiendo", "Sobreventa"):
-                long_score += 1
-            elif stochastic in ("Cruce bajista / giro a la baja", "Bajando", "Sobrecompra"):
-                short_score += 1
-
-            if candle in ("Vela alcista amplia", "Martillo", "Envolvente alcista"):
-                long_score += 1
-            elif candle in ("Vela bajista amplia", "Estrella fugaz", "Envolvente bajista"):
-                short_score += 1
-
-            if levels in ("Cerca de soporte", "Ruptura confirmada de resistencia"):
-                long_score += 1
-            elif levels in ("Cerca de resistencia", "Ruptura confirmada de soporte"):
-                short_score += 1
-
-            if trend == "Lateral":
-                long_score -= 1
-                short_score -= 1
-
-            daily_score = long_score - short_score
-            if overnight_risk == "Hay noticia / evento importante":
-                decision = "Esperar confirmación"
-            elif long_score >= 4 and long_score - short_score >= 2:
-                decision = "Largo"
-            elif short_score >= 4 and short_score - long_score >= 2:
-                decision = "Corto"
-            else:
-                decision = "Esperar confirmación"
-
-            daily_details = (
-                f"Evaluación diaria asistida (no visión automática): "
-                f"puntuación largo={long_score}, corto={short_score}, "
-                f"balance={daily_score}. Tendencia={trend}; Bollinger={bollinger}; "
-                f"Estocástico={stochastic}; Vela={candle}; Niveles={levels}; "
-                f"Riesgo nocturno={overnight_risk}. "
-                f"Resultado de reglas: {decision}."
-            )
-            reasoning = (reasoning.strip() + "\n\n" + daily_details).strip()
-
         if image_file is None:
             st.error("Primero tienes que subir una captura.")
         else:
@@ -1144,15 +1231,17 @@ Amplitud creciente:    /\   /\    /\  expansión""")
             try:
                 img = load_image(image_bytes)
                 check_message = check_image(img)
-                if section == "4H":
-                    vision_report, marked_image, auto_decision, auto_confidence = stochastic_only_analysis(img)
-                    decision = auto_decision
-                else:
-                    vision_report, marked_image = visual_diagnostics(img)
-                    auto_confidence = "No aplicable"
-                reasoning = (reasoning.strip() + "\n\n" + vision_report).strip()
+                panel_image = extract_stochastic_panel(img, section)
+                vision_report, marked_image, base_decision, auto_confidence = stochastic_only_analysis(panel_image, "4 HORAS" if section == "4H" else "DIARIA")
+                features = stochastic_learning_features(img, section)
+                # Solo se consulta el historial del mismo índice y temporalidad.
+                prior_rows = fetch_rows(section=section, instrument=instrument, limit=5000)
+                backfill_learning_features(prior_rows, section)
+                decision, learning_note, learning_examples = learn_from_history(features, prior_rows, base_decision)
+                reasoning = (reasoning.strip() + "\n\n" + vision_report + "\n\nAPRENDIZAJE: " + learning_note).strip()
+                reasoning = append_learning_features(reasoning, features)
                 digest = image_digest(image_bytes)
-                existing = fetch_rows(section=section, instrument=instrument, limit=5000)
+                existing = prior_rows
                 duplicate = any(
                     r.get("image_hash") == digest
                     and r.get("market_date") == capture_date.isoformat()
@@ -1180,28 +1269,28 @@ Amplitud creciente:    /\   /\    /\  expansión""")
                         "entry_level": entry_level.strip() or None,
                         "target_points": target,
                         "stop_level": stop_level.strip() or None,
-                        "reasoning": reasoning.strip() or None,
-                        "analysis_status": (check_message + (f" · Confianza: {auto_confidence}" if section == "4H" else "")),
+                        "reasoning": reasoning,
+                        "analysis_status": (check_message + f" · Confianza técnica: {auto_confidence}"),
                         "rule_version": RULE_VERSION,
                     }
                     try:
                         insert_analysis(record)
                     except Exception:
-                        # Si falla el alta de la fila, intenta retirar la imagen recién subida.
                         try:
                             supabase.storage.from_(BUCKET).remove([storage_path])
                         except Exception:
                             pass
                         raise
-                    st.success("Análisis y captura guardados en Supabase.")
-                    if section == "4H":
-                        st.subheader(f"PRÓXIMA VELA 4 HORAS: {decision}")
-                        st.caption("El análisis detallado de ondas y patrones queda guardado internamente.")
+                    st.success("Análisis, captura y huella de aprendizaje guardados en Supabase.")
+                    st.subheader(f"PRÓXIMA VELA {'4 HORAS' if section == '4H' else 'DIARIA'}: {decision}")
+                    st.caption(learning_note)
+                    if features is None:
+                        st.warning("No se pudo extraer una huella comparable del estocástico. Revisa que las dos líneas se vean completas.")
                     else:
-                        st.markdown("**Comprobación visual**")
-                        st.image(marked_image, use_container_width=True)
+                        st.caption(f"Huella guardada para aprendizaje futuro · ejemplos evaluados disponibles: {learning_examples}.")
+                    with st.expander("Ver análisis técnico interno", expanded=False):
                         st.text(vision_report)
-                        st.caption(check_message)
+                        st.image(marked_image, use_container_width=True)
             except Exception as exc:
                 st.error(f"No se pudo guardar el análisis: {exc}")
 
@@ -1250,6 +1339,16 @@ with tab_training:
         st.info("No hay capturas guardadas en este apartado.")
     else:
         st.caption(f"{len(rows)} registros encontrados. Pulsa cada registro para abrirlo y evaluarlo.")
+        usable = [
+            row for row in rows
+            if row.get("decision") in ("ALCISTA", "BAJISTA")
+            and read_evaluation(row).get("outcome") in ("Sí, acertó", "No, falló")
+            and read_learning_features(row)
+        ]
+        if len(usable) < 6:
+            st.info(f"Aprendizaje automático: {len(usable)}/6 ejemplos evaluados útiles. Todavía está reuniendo experiencia; mientras tanto utiliza el análisis técnico inicial.")
+        else:
+            st.success(f"Aprendizaje activo para {section_filter} · {instrument_filter}: {len(usable)} ejemplos evaluados con huella de onda.")
         for row in rows:
             evaluation = read_evaluation(row)
             title = (
@@ -1273,12 +1372,12 @@ with tab_training:
                     st.warning("No se ha podido descargar la captura del almacenamiento.")
 
                 st.markdown("**Evaluar esta predicción**")
-                outcome_options = ["Sí, acertó", "No, falló", "No entré"]
+                outcome_options = ["Pendiente", "Sí, acertó", "No, falló", "No entré"]
                 saved_outcome = evaluation.get("outcome")
-                default_outcome = saved_outcome if saved_outcome in outcome_options else "Sí, acertó"
+                default_outcome = saved_outcome if saved_outcome in outcome_options else "Pendiente"
                 with st.form(f"eval_{row['id']}"):
                     outcome = st.radio(
-                        "¿La dirección prevista para la siguiente vela 4H se cumplió?",
+                        f"¿La dirección prevista para la siguiente vela {'4 horas' if section_filter == '4H' else 'diaria'} se cumplió?",
                         outcome_options,
                         index=outcome_options.index(default_outcome),
                         horizontal=True,
@@ -1388,16 +1487,16 @@ with tab_stats:
         st.markdown("#### Resultados por horario (4H)")
         grouped = {}
         for row in rows:
-            outcome = row.get("outcome")
-            if outcome not in ("Objetivo alcanzado", "Stop alcanzado", "Operación fallida", "Predicción acertada", "Predicción fallida"):
+            outcome = read_evaluation(row).get("outcome") or row.get("outcome")
+            if outcome not in ("Objetivo alcanzado", "Stop alcanzado", "Operación fallida", "Predicción acertada", "Predicción fallida", "Sí, acertó", "No, falló"):
                 continue
             instrument = row.get("instrument") or "Sin índice"
             market_time = (row.get("market_time") or "Sin hora")[:5]
             key = (instrument, market_time)
             grouped.setdefault(key, {"objetivos": 0, "stops": 0, "fallidas": 0})
-            if outcome in ("Objetivo alcanzado", "Predicción acertada"):
+            if outcome in ("Objetivo alcanzado", "Predicción acertada", "Sí, acertó"):
                 grouped[key]["objetivos"] += 1
-            elif outcome in ("Stop alcanzado", "Predicción fallida"):
+            elif outcome in ("Stop alcanzado", "Predicción fallida", "No, falló"):
                 grouped[key]["stops"] += 1
             else:
                 grouped[key]["fallidas"] += 1
@@ -1427,6 +1526,7 @@ with tab_stats:
     st.markdown("#### Exportar historial")
     export_data = []
     for row in rows:
+        embedded_eval = read_evaluation(row)
         export_data.append({
             "fecha": row.get("market_date"),
             "hora": row.get("market_time"),
@@ -1436,10 +1536,12 @@ with tab_stats:
             "entrada": row.get("entry_level"),
             "objetivo_puntos": row.get("target_points"),
             "stop": row.get("stop_level"),
-            "resultado": row.get("outcome"),
+            "resultado": embedded_eval.get("outcome") or row.get("outcome"),
+            "puntos_favorables": embedded_eval.get("favorable_points"),
+            "puntos_adversos": embedded_eval.get("adverse_points"),
             "motivo": row.get("outcome_reason"),
             "puntos_que_faltaron": row.get("missed_points"),
-            "notas": row.get("outcome_notes"),
+            "notas": embedded_eval.get("notes") or row.get("outcome_notes"),
             "id": row.get("id"),
         })
     if export_data:
@@ -1454,8 +1556,10 @@ with tab_stats:
 
 st.divider()
 st.caption(
-    "Versión 0.6: registro y entrenamiento en Supabase, bibliotecas técnicas independientes 4H/1D "
-    "y detección experimental de hasta cinco zonas de soporte y resistencia por proximidad. La conversión "
+    "Versión 2.0: análisis automático del estocástico en 4H/1D, huellas de patrones y aprendizaje por similitud con resultados evaluados en Supabase. "
+    "La comparación histórica es experimental y requiere muestras suficientes. "
+    "No consulta cotizaciones ni noticias en tiempo real. "
+    "La conversión "
     "a precios requiere calibración manual de la escala y revisión visual; no reconoce de forma validada "
     "patrones de velas ni consulta XTB, cotizaciones o noticias. "
     "No genera señales fiables; valida cualquier lectura manualmente."
