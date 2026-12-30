@@ -458,6 +458,17 @@ def stochastic_only_analysis(image):
         return float(np.polyfit(x-x[0],a,1)[0])
     sk,sd=slope(kv),slope(dv)
     spread=float(kv[-1]-dv[-1])
+    # La pendiente global puede ocultar un giro muy reciente. Medimos también
+    # el tramo final, que es lo más útil para detectar una señal precoz.
+    recent_n=min(len(ix), max(8, int(len(ix)*0.16)))
+    recent_ix=ix[-recent_n:]
+    recent_k=k[recent_ix]
+    recent_d=d[recent_ix]
+    recent_x=recent_ix.astype(float)-float(recent_ix[0])
+    recent_sk=float(np.polyfit(recent_x,recent_k,1)[0]) if len(recent_ix)>=3 else 0.0
+    recent_sd=float(np.polyfit(recent_x,recent_d,1)[0]) if len(recent_ix)>=3 else 0.0
+    recent_k_100=recent_sk*100.0
+    recent_d_100=recent_sd*100.0
     delta=float(kv[-1]-kv[-min(6,len(kv))])
     prev_delta=float(kv[-min(6,len(kv))]-kv[-min(11,len(kv))]) if len(kv)>=11 else delta
     accel=delta-prev_delta
@@ -486,6 +497,20 @@ def stochastic_only_analysis(image):
         score+=0.75; reasons.append("%K está por encima de %D")
     elif spread< -3:
         score-=0.75; reasons.append("%K está por debajo de %D")
+    # Confluencia de posición y pendiente reciente: permite advertir giros
+    # tempranos aunque la pendiente de toda la ventana siga siendo neutra.
+    if recent_k_100 > 3.0 and spread > 0:
+        score += 0.75; reasons.append("tramo final de %K acelera al alza y permanece sobre %D")
+    elif recent_k_100 < -3.0 and spread < 0:
+        score -= 0.75; reasons.append("tramo final de %K acelera a la baja y permanece bajo %D")
+    elif recent_k_100 > 4.0:
+        score += 0.35; reasons.append("giro alcista reciente de %K aún sin confirmación completa")
+    elif recent_k_100 < -4.0:
+        score -= 0.35; reasons.append("giro bajista reciente de %K aún sin confirmación completa")
+    if recent_d_100 > 3.0 and recent_k_100 > 0:
+        score += 0.25; reasons.append("%D acompaña el impulso alcista reciente")
+    elif recent_d_100 < -3.0 and recent_k_100 < 0:
+        score -= 0.25; reasons.append("%D acompaña el impulso bajista reciente")
     if delta>5:
         score+=0.65; reasons.append("%K recupera terreno en el tramo final")
     elif delta< -5:
@@ -571,11 +596,11 @@ def stochastic_only_analysis(image):
     # de una oportunidad temprana. El umbral precoz no equivale a entrada segura.
     if score >= 2.0:
         decision = "ALCISTA"
-    elif score >= 0.85:
+    elif score >= 0.60:
         decision = "ALCISTA PRECOZ"
     elif score <= -2.0:
         decision = "BAJISTA"
-    elif score <= -0.85:
+    elif score <= -0.60:
         decision = "BAJISTA PRECOZ"
     else:
         decision = "ESPERAR"
@@ -592,7 +617,7 @@ def stochastic_only_analysis(image):
         if len(pts)>1: draw.line(pts,fill=color,width=3)
     paint(k,(30,145,255)); paint(d,(255,145,25))
     lines=[f"SEÑAL INTERNA PARA LA PRÓXIMA VELA 4H: {decision}",
-           f"Puntuación direccional interna: {score:+.2f} (umbral precoz ±0,85; señal clara ±2,00).",
+           f"Puntuación direccional interna: {score:+.2f} (umbral precoz ±0,60; señal clara ±2,00).",
            f"Confluencia interna: {confidence} (no equivale a probabilidad de acierto).",
            f"Lectura estimada: %K {kv[-1]:.1f} · %D {dv[-1]:.1f} · amplitud {amp:.1f}/100.",
            f"Pendiente normalizada por 100 píxeles: %K {slope_k_100:+.2f} · %D {slope_d_100:+.2f}; aceleración {accel:+.2f}.",
@@ -1370,8 +1395,16 @@ with tab_stats:
             item["bull"].append(float(ev.get("bullish_points", ev.get("favorable_points", 0)) or 0))
             item["bear"].append(float(ev.get("bearish_points", ev.get("adverse_points", 0)) or 0))
         for signal, item in by_signal.items():
-            rate = 100 * item["hit"] / item["n"] if item["n"] else 0
-            st.write(f"**{signal}** · {item['n']} evaluaciones · {rate:.1f}% cumplidas · media recorrido alcista {sum(item['bull'])/len(item['bull']):.1f} pts · media recorrido bajista {sum(item['bear'])/len(item['bear']):.1f} pts")
+            # Puede haber registros "No entré" sin recorridos; no dividir
+            # entre cero ni presentar medias vacías como si fueran datos.
+            if item["n"] == 0:
+                continue
+            rate = 100 * item["hit"] / item["n"]
+            bull_avg = sum(item["bull"]) / len(item["bull"]) if item["bull"] else None
+            bear_avg = sum(item["bear"]) / len(item["bear"]) if item["bear"] else None
+            bull_txt = f"{bull_avg:.1f} pts" if bull_avg is not None else "sin datos"
+            bear_txt = f"{bear_avg:.1f} pts" if bear_avg is not None else "sin datos"
+            st.write(f"**{signal}** · {item['n']} evaluaciones · {rate:.1f}% cumplidas · media recorrido alcista {bull_txt} · media recorrido bajista {bear_txt}")
     total = len(rows)
     completed = total - counts["Pendiente"]
     c1, c2, c3 = st.columns(3)
