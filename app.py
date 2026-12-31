@@ -44,7 +44,7 @@ except Exception as exc:
     CONNECTION_ERROR = str(exc)
 
 BUCKET = "trading-captures"
-RULE_VERSION = "supabase-training-1.6-early-signals-directional-range"
+RULE_VERSION = "supabase-pattern-memory-2.0"
 
 # -------------------------------------------------------------------
 # UTILIDADES
@@ -185,6 +185,11 @@ def display_analysis_card(row):
         clean_reasoning = row["reasoning"].split(EVAL_MARKER, 1)[0].strip()
         if clean_reasoning:
             st.write(clean_reasoning)
+    elif row.get("reasoning") and row.get("section") == "4H":
+        clean_reasoning = row["reasoning"].split(PATTERN_MARKER, 1)[0].split(EVAL_MARKER, 1)[0].strip()
+        if clean_reasoning:
+            with st.expander("Ver análisis interno y patrones", expanded=False):
+                st.write(clean_reasoning)
     if row.get("outcome_reason"):
         st.caption(f"Motivo: {row['outcome_reason']}")
     if row.get("missed_points") is not None:
@@ -592,8 +597,13 @@ def stochastic_only_analysis(image):
             reasons.append(f"componente dominante de Fourier: frecuencia relativa {dom/max(1,len(series)-1):.3f}")
     reasons.append(cycle_note)
 
-    # Dos escalones de señal: no exigir confluencia máxima para advertir
-    # de una oportunidad temprana. El umbral precoz no equivale a entrada segura.
+    # Enfoque de oportunidad: la señal direccional no debe depender solo de
+    # cruces confirmados. Si el score compuesto queda cerca de cero, usamos
+    # una lectura de impulso del tramo final como desempate prudente.
+    # Esto aumenta avisos tempranos, pero NO demuestra que el objetivo en puntos
+    # sea alcanzable: el estocástico aislado no contiene escala de precio.
+    momentum = (recent_k_100 * 0.45 + recent_d_100 * 0.20
+                + delta * 0.12 + (spread * 0.10))
     if score >= 2.0:
         decision = "ALCISTA"
     elif score >= 0.60:
@@ -602,6 +612,12 @@ def stochastic_only_analysis(image):
         decision = "BAJISTA"
     elif score <= -0.60:
         decision = "BAJISTA PRECOZ"
+    elif momentum >= 0.35:
+        decision = "ALCISTA PRECOZ"
+        reasons.append(f"desempate por impulso final alcista ({momentum:+.2f})")
+    elif momentum <= -0.35:
+        decision = "BAJISTA PRECOZ"
+        reasons.append(f"desempate por impulso final bajista ({momentum:+.2f})")
     else:
         decision = "ESPERAR"
     strength=abs(score)
@@ -616,8 +632,10 @@ def stochastic_only_analysis(image):
             xx=int(x0+j); yy=int(y0+ph*(1-series[j]/100)); pts.append((xx,yy))
         if len(pts)>1: draw.line(pts,fill=color,width=3)
     paint(k,(30,145,255)); paint(d,(255,145,25))
-    lines=[f"SEÑAL INTERNA PARA LA PRÓXIMA VELA 4H: {decision}",
-           f"Puntuación direccional interna: {score:+.2f} (umbral precoz ±0,60; señal clara ±2,00).",
+    lines=[f"OPORTUNIDAD DIRECCIONAL 4H: {decision}",
+           "Objetivo de referencia: DAX +20 puntos · NASDAQ 100 +40 puntos (no garantizado ni calculable desde el estocástico aislado).",
+           "La señal indica sesgo direccional; no proporciona un precio de entrada ni confirma que haya recorrido libre hasta el objetivo.",
+           f"Puntuación direccional interna: {score:+.2f} (umbral precoz ±0,60; señal clara ±2,00; desempate por impulso final ±0,35).",
            f"Confluencia interna: {confidence} (no equivale a probabilidad de acierto).",
            f"Lectura estimada: %K {kv[-1]:.1f} · %D {dv[-1]:.1f} · amplitud {amp:.1f}/100.",
            f"Pendiente normalizada por 100 píxeles: %K {slope_k_100:+.2f} · %D {slope_d_100:+.2f}; aceleración {accel:+.2f}.",
@@ -627,6 +645,193 @@ def stochastic_only_analysis(image):
     lines.append("No existe predicción exacta garantizada; la señal debe validarse con resultados históricos.")
     return "\n".join(lines),annotated,decision,confidence
 
+
+
+# -------------------------------------------------------------------
+# MEMORIA DE PATRONES: aprende de capturas anteriores ya evaluadas.
+# Los rasgos se guardan dentro de reasoning para no alterar el esquema SQL.
+# -------------------------------------------------------------------
+PATTERN_MARKER = "\n\n[[STOCHASTIC_PATTERN_FEATURES]]"
+
+
+def extract_stochastic_features(image):
+    """Extrae una firma reproducible de las curvas %K/%D desde una captura."""
+    import numpy as np
+    arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    h, w, _ = arr.shape
+    if h < 180 or w < 350:
+        return None
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    y0, y1 = int(h * .04), int(h * .96)
+    x0, x1 = int(w * .025), int(w * .975)
+    cr, cg, cb = r[y0:y1, x0:x1], g[y0:y1, x0:x1], b[y0:y1, x0:x1]
+    blue = (cb > 70) & (cb > cr * 1.12) & (cb > cg * 1.02) & ((cb-cr) > 15)
+    orange = (cr > 115) & (cg > 45) & (cr > cb * 1.12) & (cg > cb * 1.05) & ((cr-cb) > 25)
+
+    def trace(mask):
+        vals = np.full(mask.shape[1], np.nan)
+        for xx in range(mask.shape[1]):
+            yy = np.flatnonzero(mask[:, xx])
+            if 0 < len(yy) <= 24:
+                vals[xx] = float(np.median(yy))
+        good = np.flatnonzero(np.isfinite(vals))
+        if len(good) < max(30, int(mask.shape[1] * .15)):
+            return None
+        vals = np.interp(np.arange(len(vals)), good, vals[good])
+        # Suavizado leve para reducir cuadrícula y antialiasing.
+        if len(vals) >= 5:
+            vals = np.convolve(vals, np.ones(5)/5, mode="same")
+        return vals
+
+    ky, dy = trace(blue), trace(orange)
+    if ky is None or dy is None:
+        return None
+    ph = y1-y0
+    k = np.clip(100 * (ph-ky)/ph, 0, 100)
+    d = np.clip(100 * (ph-dy)/ph, 0, 100)
+    # Normalizar las dos ondas a 48 puntos, conservando altura y forma.
+    x_old = np.linspace(0, 1, len(k))
+    x_new = np.linspace(0, 1, 48)
+    ks = np.interp(x_new, x_old, k)
+    ds = np.interp(x_new, x_old, d)
+    return {
+        "version": 1,
+        "k": [round(float(v), 2) for v in ks],
+        "d": [round(float(v), 2) for v in ds],
+        "k_end": round(float(k[-1]), 2),
+        "d_end": round(float(d[-1]), 2),
+        "k_slope": round(float(np.polyfit(np.arange(min(12, len(k))), k[-12:], 1)[0]), 3),
+        "d_slope": round(float(np.polyfit(np.arange(min(12, len(d))), d[-12:], 1)[0]), 3),
+    }
+
+
+def read_pattern_features(row):
+    raw = row.get("reasoning") or ""
+    if PATTERN_MARKER not in raw:
+        return None
+    try:
+        obj = json.loads(raw.split(PATTERN_MARKER, 1)[1].split(EVAL_MARKER, 1)[0].strip())
+        if len(obj.get("k", [])) == 48 and len(obj.get("d", [])) == 48:
+            return obj
+    except Exception:
+        pass
+    return None
+
+
+def append_pattern_features(reasoning, features):
+    base = (reasoning or "").split(PATTERN_MARKER, 1)[0].split(EVAL_MARKER, 1)[0].rstrip()
+    return base + PATTERN_MARKER + json.dumps(features, ensure_ascii=False)
+
+
+def pattern_similarity(a, b):
+    """0..100: combina parecido de forma y proximidad de niveles."""
+    import numpy as np
+    try:
+        ak, ad = np.asarray(a["k"], dtype=float), np.asarray(a["d"], dtype=float)
+        bk, bd = np.asarray(b["k"], dtype=float), np.asarray(b["d"], dtype=float)
+        if min(len(ak), len(ad), len(bk), len(bd)) != 48:
+            return 0.0
+        av = np.r_[ak, ad]
+        bv = np.r_[bk, bd]
+        if np.std(av) < 1e-6 or np.std(bv) < 1e-6:
+            corr = 0.0
+        else:
+            corr = float(np.corrcoef(av, bv)[0, 1])
+        corr = max(0.0, min(1.0, (corr + 1) / 2))
+        proximity = max(0.0, 1.0 - float(np.mean(np.abs(av-bv))) / 100.0)
+        end_similarity = max(0.0, 1.0 - (abs(float(a.get("k_end", ak[-1]))-float(b.get("k_end", bk[-1]))) + abs(float(a.get("d_end", ad[-1]))-float(b.get("d_end", bd[-1]))))/200.0)
+        return 100.0 * (0.50*corr + 0.30*proximity + 0.20*end_similarity)
+    except Exception:
+        return 0.0
+
+
+def pattern_memory_report(current_features, historical_rows, current_decision, instrument, section):
+    """Compara con capturas evaluadas del mismo índice y temporalidad."""
+    if not current_features:
+        return "\n\nMEMORIA DE PATRONES: no se pudo extraer una firma legible de esta captura.", current_decision
+    candidates = []
+    checked = 0
+    for row in historical_rows[:60]:
+        if row.get("section") != section or row.get("instrument") != instrument:
+            continue
+        ev = read_evaluation(row)
+        outcome = ev.get("outcome") or row.get("outcome") or ""
+        if outcome not in ("Se cumplió", "No se cumplió", "Sí, acertó", "No, falló", "Predicción acertada", "Predicción fallida"):
+            continue
+        features = read_pattern_features(row)
+        if features is None and row.get("image_path"):
+            data = get_image_bytes(row.get("image_path"))
+            if data:
+                try:
+                    features = extract_stochastic_features(load_image(data))
+                except Exception:
+                    features = None
+        if features is None:
+            continue
+        checked += 1
+        similarity = pattern_similarity(current_features, features)
+        if similarity >= 72.0:
+            candidates.append((similarity, row, ev, outcome))
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    matches = candidates[:20]
+    header = f"\n\nMEMORIA DE PATRONES ({instrument} · {section}):"
+    if not matches:
+        return (header + f" todavía no hay ejemplos históricos suficientemente parecidos. Se han podido comparar {checked} capturas evaluadas; la biblioteca seguirá creciendo."), current_decision
+
+    bull = bear = 0
+    bull_points, bear_points = [], []
+    for sim, row, ev, outcome in matches:
+        old_decision = str(row.get("decision") or "").upper()
+        old_bull = old_decision.startswith("ALCISTA") or old_decision in ("LARGO", "LONG")
+        old_bear = old_decision.startswith("BAJISTA") or old_decision in ("CORTO", "SHORT")
+        success = outcome in ("Se cumplió", "Sí, acertó", "Predicción acertada")
+        if old_bull or old_bear:
+            realized_bull = old_bull if success else old_bear
+            if realized_bull:
+                bull += 1
+            else:
+                bear += 1
+        bp = float(ev.get("bullish_points", ev.get("favorable_points", 0)) or 0)
+        sp = float(ev.get("bearish_points", ev.get("adverse_points", 0)) or 0)
+        bull_points.append(bp)
+        bear_points.append(sp)
+
+    directional_n = bull + bear
+    if directional_n:
+        bull_pct = 100.0 * bull / directional_n
+        bear_pct = 100.0 * bear / directional_n
+    else:
+        bull_pct = bear_pct = 0.0
+    avg_sim = sum(x[0] for x in matches) / len(matches)
+    avg_bull = sum(bull_points)/len(bull_points) if bull_points else 0.0
+    avg_bear = sum(bear_points)/len(bear_points) if bear_points else 0.0
+    lines = [
+        f"{len(matches)} patrones similares encontrados (semejanza media {avg_sim:.1f}/100; umbral 72).",
+        f"Entre los patrones con dirección identificable: alcista después {bull}/{directional_n} ({bull_pct:.1f}%) · bajista después {bear}/{directional_n} ({bear_pct:.1f}%).",
+        f"Recorrido medio registrado en esas capturas: +{avg_bull:.1f} puntos alcistas y {avg_bear:.1f} puntos bajistas.",
+        "Estos porcentajes describen el pequeño histórico comparable, no una probabilidad garantizada ni una expectativa neta de costes."
+    ]
+    adjusted = current_decision
+    # La memoria solo aporta una señal precoz si hay al menos 8 ejemplos comparables,
+    # un sesgo >=70% y la lectura técnica actual no contradice ese sesgo.
+    if directional_n >= 8 and bull_pct >= 70 and current_decision in ("ESPERAR", "ALCISTA PRECOZ", "ALCISTA"):
+        if current_decision == "ESPERAR":
+            adjusted = "ALCISTA PRECOZ"
+            lines.append("APOYO DEL HISTÓRICO: patrón repetido con sesgo alcista fuerte; eleva ESPERAR a ALCISTA PRECOZ, pendiente de confirmación.")
+        else:
+            lines.append("APOYO DEL HISTÓRICO: coincide con el sesgo alcista de la lectura actual.")
+    elif directional_n >= 8 and bear_pct >= 70 and current_decision in ("ESPERAR", "BAJISTA PRECOZ", "BAJISTA"):
+        if current_decision == "ESPERAR":
+            adjusted = "BAJISTA PRECOZ"
+            lines.append("APOYO DEL HISTÓRICO: patrón repetido con sesgo bajista fuerte; eleva ESPERAR a BAJISTA PRECOZ, pendiente de confirmación.")
+        else:
+            lines.append("APOYO DEL HISTÓRICO: coincide con el sesgo bajista de la lectura actual.")
+    elif directional_n >= 8 and ((bull_pct >= 70 and current_decision.startswith("BAJISTA")) or (bear_pct >= 70 and current_decision.startswith("ALCISTA"))):
+        lines.append("AVISO: el histórico comparable contradice la señal actual; no se fuerza un cambio automático.")
+    else:
+        lines.append("Aprendizaje en formación: aún no hay suficientes repeticiones para modificar la señal.")
+    return header + "\n" + "\n".join("• " + x for x in lines), adjusted
 
 def wave_theory_text():
     return """### Biblioteca de ondas y osciladores
@@ -1183,15 +1388,25 @@ Amplitud creciente:    /\   /\    /\  expansión""")
             try:
                 img = load_image(image_bytes)
                 check_message = check_image(img)
+                pattern_features = None
+                memory_text = ""
                 if section == "4H":
                     vision_report, marked_image, auto_decision, auto_confidence = stochastic_only_analysis(img)
                     decision = auto_decision
+                    pattern_features = extract_stochastic_features(img)
                 else:
                     vision_report, marked_image = visual_diagnostics(img)
                     auto_confidence = "No aplicable"
                 reasoning = (reasoning.strip() + "\n\n" + vision_report).strip()
                 digest = image_digest(image_bytes)
                 existing = fetch_rows(section=section, instrument=instrument, limit=5000)
+                if section == "4H" and pattern_features:
+                    memory_text, memory_decision = pattern_memory_report(
+                        pattern_features, existing, decision, instrument, section
+                    )
+                    reasoning = (reasoning + memory_text).strip()
+                    decision = memory_decision
+                    reasoning = append_pattern_features(reasoning, pattern_features)
                 duplicate = any(
                     r.get("image_hash") == digest
                     and r.get("market_date") == capture_date.isoformat()
@@ -1235,7 +1450,9 @@ Amplitud creciente:    /\   /\    /\  expansión""")
                     st.success("Análisis y captura guardados en Supabase.")
                     if section == "4H":
                         st.subheader(f"PRÓXIMA VELA 4 HORAS: {decision}")
-                        st.caption("El análisis detallado de ondas y patrones queda guardado internamente.")
+                        if memory_text:
+                            st.info(memory_text)
+                        st.caption("La comparación histórica se basa en capturas evaluadas del mismo índice y temporalidad.")
                     else:
                         st.markdown("**Comprobación visual**")
                         st.image(marked_image, use_container_width=True)
