@@ -44,7 +44,7 @@ except Exception as exc:
     CONNECTION_ERROR = str(exc)
 
 BUCKET = "trading-captures"
-RULE_VERSION = "supabase-pattern-memory-2.0"
+RULE_VERSION = "supabase-pattern-memory-2.1"
 
 # -------------------------------------------------------------------
 # UTILIDADES
@@ -655,7 +655,12 @@ PATTERN_MARKER = "\n\n[[STOCHASTIC_PATTERN_FEATURES]]"
 
 
 def extract_stochastic_features(image):
-    """Extrae una firma reproducible de las curvas %K/%D desde una captura."""
+    """Extrae una firma %K/%D normalizada al tramo realmente visible.
+
+    La posición horizontal de la onda en la captura no altera la firma:
+    sirve tanto si el extremo visible queda en mitad de la pantalla como
+    si llega al borde derecho. No rellena el espacio vacío posterior.
+    """
     import numpy as np
     arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
     h, w, _ = arr.shape
@@ -674,34 +679,45 @@ def extract_stochastic_features(image):
             yy = np.flatnonzero(mask[:, xx])
             if 0 < len(yy) <= 24:
                 vals[xx] = float(np.median(yy))
-        good = np.flatnonzero(np.isfinite(vals))
-        if len(good) < max(30, int(mask.shape[1] * .15)):
-            return None
-        vals = np.interp(np.arange(len(vals)), good, vals[good])
-        # Suavizado leve para reducir cuadrícula y antialiasing.
-        if len(vals) >= 5:
-            vals = np.convolve(vals, np.ones(5)/5, mode="same")
         return vals
 
     ky, dy = trace(blue), trace(orange)
-    if ky is None or dy is None:
+    # Solo usar columnas donde se han detectado ambas curvas.
+    common = np.isfinite(ky) & np.isfinite(dy)
+    ids = np.flatnonzero(common)
+    if len(ids) < max(35, int((x1-x0) * .12)):
         return None
+    left, right = int(ids[0]), int(ids[-1])
+    # Recortar al tramo dibujado: ignora margen izquierdo/derecho y evita
+    # que una captura con la onda centrada se convierta en una falsa meseta.
+    local_x = np.arange(left, right + 1)
+    k_part, d_part = ky[left:right+1], dy[left:right+1]
+    good = np.isfinite(k_part) & np.isfinite(d_part)
+    if good.sum() < 35 or good.mean() < .55:
+        return None
+    # Interpolar únicamente dentro del tramo común observado; nunca extrapolar
+    # más allá del primer/último píxel de las dos líneas.
+    k_part = np.interp(local_x, local_x[good], k_part[good])
+    d_part = np.interp(local_x, local_x[good], d_part[good])
     ph = y1-y0
-    k = np.clip(100 * (ph-ky)/ph, 0, 100)
-    d = np.clip(100 * (ph-dy)/ph, 0, 100)
-    # Normalizar las dos ondas a 48 puntos, conservando altura y forma.
+    k = np.clip(100 * (ph-k_part) / ph, 0, 100)
+    d = np.clip(100 * (ph-d_part) / ph, 0, 100)
+    # Normalizar ambas curvas a 48 puntos para comparar formas aunque la
+    # captura tenga otra anchura o el usuario deje la onda en otra posición.
     x_old = np.linspace(0, 1, len(k))
     x_new = np.linspace(0, 1, 48)
     ks = np.interp(x_new, x_old, k)
     ds = np.interp(x_new, x_old, d)
+    tail = min(12, len(k))
     return {
-        "version": 1,
+        "version": 2,
         "k": [round(float(v), 2) for v in ks],
         "d": [round(float(v), 2) for v in ds],
         "k_end": round(float(k[-1]), 2),
         "d_end": round(float(d[-1]), 2),
-        "k_slope": round(float(np.polyfit(np.arange(min(12, len(k))), k[-12:], 1)[0]), 3),
-        "d_slope": round(float(np.polyfit(np.arange(min(12, len(d))), d[-12:], 1)[0]), 3),
+        "k_slope": round(float(np.polyfit(np.arange(tail), k[-tail:], 1)[0]), 3),
+        "d_slope": round(float(np.polyfit(np.arange(tail), d[-tail:], 1)[0]), 3),
+        "visible_span_px": int(right-left+1),
     }
 
 
@@ -711,7 +727,8 @@ def read_pattern_features(row):
         return None
     try:
         obj = json.loads(raw.split(PATTERN_MARKER, 1)[1].split(EVAL_MARKER, 1)[0].strip())
-        if len(obj.get("k", [])) == 48 and len(obj.get("d", [])) == 48:
+        if (len(obj.get("k", [])) == 48 and len(obj.get("d", [])) == 48
+                and int(obj.get("version", 0) or 0) >= 2):
             return obj
     except Exception:
         pass
