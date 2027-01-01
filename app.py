@@ -604,25 +604,41 @@ def stochastic_only_analysis(image):
     # sea alcanzable: el estocástico aislado no contiene escala de precio.
     momentum = (recent_k_100 * 0.45 + recent_d_100 * 0.20
                 + delta * 0.12 + (spread * 0.10))
+    # En capturas legibles la app siempre se decanta por una dirección.
+    # Primero manda la puntuación conjunta; si queda neutral, desempata el
+    # impulso más reciente y, después, la pendiente/posición relativa de K y D.
     if score >= 2.0:
         decision = "ALCISTA"
-    elif score >= 0.60:
-        decision = "ALCISTA PRECOZ"
     elif score <= -2.0:
         decision = "BAJISTA"
-    elif score <= -0.60:
-        decision = "BAJISTA PRECOZ"
-    elif momentum >= 0.35:
-        decision = "ALCISTA PRECOZ"
+    elif score > 0.0:
+        decision = "ALCISTA"
+        reasons.append("dirección alcista por predominio de la puntuación conjunta")
+    elif score < 0.0:
+        decision = "BAJISTA"
+        reasons.append("dirección bajista por predominio de la puntuación conjunta")
+    elif momentum > 0.0:
+        decision = "ALCISTA"
         reasons.append(f"desempate por impulso final alcista ({momentum:+.2f})")
-    elif momentum <= -0.35:
-        decision = "BAJISTA PRECOZ"
+    elif momentum < 0.0:
+        decision = "BAJISTA"
         reasons.append(f"desempate por impulso final bajista ({momentum:+.2f})")
     else:
-        decision = "ESPERAR"
+        # Empate matemático exacto: usar el último cambio conjunto de K/D.
+        last_move = float((kv[-1]-kv[-min(6,len(kv))]) + (dv[-1]-dv[-min(6,len(dv))]))
+        if last_move > 0.0:
+            decision = "ALCISTA"
+        elif last_move < 0.0:
+            decision = "BAJISTA"
+        elif spread > 0.0 or (spread == 0.0 and kv[-1] >= 50.0):
+            decision = "ALCISTA"
+        else:
+            decision = "BAJISTA"
+        reasons.append("desempate direccional: ventaja mínima; confianza muy baja")
     strength=abs(score)
-    confidence="Confluencia alta (sin calibrar)" if strength>=3.0 and len(reasons)>=4 else ("Señal temprana: confirmar riesgo y recorrido" if "PRECOZ" in decision else "Confluencia limitada")
-    if decision=="ESPERAR": confidence="Sin ventaja direccional suficiente o señales enfrentadas"
+    confidence=("Confluencia alta (sin calibrar)" if strength>=3.0 and len(reasons)>=4
+                else "Confluencia moderada (sin calibrar)" if strength>=1.5
+                else "Ventaja débil: dirección elegida por desempate; riesgo elevado")
     # Dibujo de trazas reconstruidas para auditar lo que detectó el programa.
     for level in (20,50,80):
         yy=int(y0+ph*(1-level/100)); draw.line((x0,yy,x1,yy),fill=(115,115,115),width=1)
@@ -632,10 +648,10 @@ def stochastic_only_analysis(image):
             xx=int(x0+j); yy=int(y0+ph*(1-series[j]/100)); pts.append((xx,yy))
         if len(pts)>1: draw.line(pts,fill=color,width=3)
     paint(k,(30,145,255)); paint(d,(255,145,25))
-    lines=[f"OPORTUNIDAD DIRECCIONAL 4H: {decision}",
+    lines=[f"DIRECCIÓN ESTIMADA PRÓXIMA VELA 4H: {decision}",
            "Objetivo de referencia: DAX +20 puntos · NASDAQ 100 +40 puntos (no garantizado ni calculable desde el estocástico aislado).",
            "La señal indica sesgo direccional; no proporciona un precio de entrada ni confirma que haya recorrido libre hasta el objetivo.",
-           f"Puntuación direccional interna: {score:+.2f} (umbral precoz ±0,60; señal clara ±2,00; desempate por impulso final ±0,35).",
+           f"Puntuación direccional interna: {score:+.2f} (prioridad a puntuación conjunta; desempate por impulso y posición final).",
            f"Confluencia interna: {confidence} (no equivale a probabilidad de acierto).",
            f"Lectura estimada: %K {kv[-1]:.1f} · %D {dv[-1]:.1f} · amplitud {amp:.1f}/100.",
            f"Pendiente normalizada por 100 píxeles: %K {slope_k_100:+.2f} · %D {slope_d_100:+.2f}; aceleración {accel:+.2f}.",
